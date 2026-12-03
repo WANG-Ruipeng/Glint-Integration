@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.dxil
+*.npy
+*.npz
+/generated/
+/.venv/
