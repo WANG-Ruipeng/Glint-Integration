@@ -3,5 +3,6 @@ __pycache__/
 *.dxil
 *.npy
 *.npz
+!/experiments/inputs.npz
 /generated/
 /.venv/

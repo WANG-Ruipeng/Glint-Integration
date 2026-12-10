@@ -2,7 +2,7 @@
 
 Core routines for deterministic glint integration on explicit microgeometry under area lights and environment maps. The examples construct their inputs procedurally. Bring your own tangent-space normals and linear HDR lighting to build tables for a renderer.
 
-[Paper (PDF)](doc/paper/glints-paper-full.pdf) · [Rectangular lights](doc/area.md) · [Distributed IBL](doc/ibl.md) · [Solar highlights](doc/solar.md) · [ReSTIR](doc/restir.md) · [Source code](src/)
+[Paper (PDF)](doc/paper/glints-paper-full.pdf) · [Paper experiments](#paper-experiments) · [Rectangular lights](doc/area.md) · [Distributed IBL](doc/ibl.md) · [Solar highlights](doc/solar.md) · [ReSTIR](doc/restir.md) · [Source code](src/)
 
 ## Quick start
 
@@ -18,6 +18,28 @@ If DirectX Shader Compiler is installed, pass its executable to also compile the
 ```sh
 python src/check.py --dxc dxc
 ```
+
+## Paper experiments
+
+Run the three evaluation examples with the same NumPy installation. The inputs are included.
+
+```sh
+python experiments/run.py
+```
+
+| Paper result | What the script computes |
+| --- | --- |
+| Camera orbit (Fig. 9) | Relative luminance error on the four original 64 × 64 crops and strict eight-neighbor peak matches against the 64-segment reference. |
+| Solar color ablation (Table 2) | The 12 solar cells from a 5 × 4 texel patch of the Kloofendal HDR. It integrates the bilinear radiance over solid angle and checks that the per-cell and single-color controls preserve RGB flux. |
+| Reservoir shading (Fig. 16) | The kettle cost and error comparison from recorded CPU/GPU timings and errors for three scrambles per setting. For two receivers it sums visible columns of the 40 × 40 lamp contribution maps and reports the retained luminance at 25%, 50% and 75% visible area. |
+
+To shade the two receivers again with the six-chord CPU reference, use Wu et al.'s original material. In their pinned checkout, run `python convert.py --input demo/scratched.exr --output converted` with the converter dependencies installed. Then run this command from the root of this repository. [Wu et al. material and converter](https://github.com/lwwu2/glint24/tree/7021c83b7681f9208d62e3d74acaff8a3ba2fc3e)
+
+```sh
+python experiments/render_receivers.py /path/to/glint24/converted/scratched/normal
+```
+
+The crops and tile integrals are linear renderer outputs. The solar input comes from Poly Haven's CC0 panorama. [Kloofendal 43d Clear](https://polyhaven.com/a/kloofendal_43d_clear)
 
 ## What to precompute
 
@@ -37,4 +59,4 @@ python src/ibl/environment.py panorama.npy lighting.npz --size 64
 python src/restir/environment.py panorama.npy generated
 ```
 
-The [area-light module](doc/area.md) implements the per-face six-chord first pass. The IBL module includes an input-fitted partition and a CPU reference for distributed parent shading. The public examples cover a single generation of reservoir reuse. Their checks use analytic cases and generated inputs. The historical scenes, fitted parameters, hardware timings, peak refinement pipeline and full renderer are outside this release.
+The [area-light module](doc/area.md) implements the per-face six-chord first pass. The IBL module includes an input-fitted partition and a CPU reference for distributed parent shading. The public examples cover a single generation of reservoir reuse. The core checks use analytic cases and generated inputs.
