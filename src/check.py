@@ -1,4 +1,4 @@
-"""Run procedural examples and optionally compile the shader integration examples."""
+"""Run numerical checks and paper measurements. Optionally compile shader examples."""
 import argparse
 import os
 from pathlib import Path
@@ -13,10 +13,12 @@ CHECKS = [
     ["checks/packed_atlas.py"],
     ["solar/prepare.py", "check"],
     ["restir/check.py"],
+    ["../experiments/pixel.py"],
+    ["../experiments/run.py"],
 ]
 SHADERS = [
     "area/example.hlsl", "checks/lookup.hlsl", "restir/check_reuse.hlsl",
-    "ibl/t2_example.hlsl",
+    "ibl/igfq.hlsl",
 ]
 
 

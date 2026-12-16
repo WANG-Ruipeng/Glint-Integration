@@ -49,6 +49,7 @@ def pack(atlas):
             packed[start:start+width] = np.bitwise_or.reduce(grouped << shifts[:, None], axis=2)
     return dict(words=words, layers=np.asarray(layers, dtype="<u4"),
                 supports=widths.astype("<f4"), covariance=atlas["covariance"].astype("<f4"),
+                children=atlas["children"].astype("<f4"), tilt=atlas["tilt"].astype("<f4"),
                 size_xy=atlas["size_xy"], parents=parents, padded_parents=padded)
 
 

@@ -48,11 +48,16 @@ float3 GlintFootprint(StructuredBuffer<uint> words, StructuredBuffer<uint4> laye
     float tx,ty;
     GlintLevels(supports, count, halfWidths.x, x0, x1, tx);
     GlintLevels(supports, count, halfWidths.y, y0, y1, ty);
-    float3 a = lerp(GlintLayer(words,layers[y0*count+x0],uv,k,padded),
-                    GlintLayer(words,layers[y0*count+x1],uv,k,padded),tx);
-    float3 b = lerp(GlintLayer(words,layers[y1*count+x0],uv,k,padded),
-                    GlintLayer(words,layers[y1*count+x1],uv,k,padded),tx);
-    float3 rec = lerp(a,b,ty);
+    // The diagonal belongs to the scale cell. Each vertex reads four spatial nodes.
+    bool upper = ((x0+y0)&1) != 0;
+    bool fx = upper ? tx>ty : tx+ty>1;
+    bool fy = upper ? !fx : fx;
+    float2 t = float2(fx ? 1-tx : tx, fy ? 1-ty : ty);
+    uint a = fx ? x1 : x0, b = fy ? y1 : y0;
+    uint c = fx ? x0 : x1, d = fy ? y0 : y1;
+    float3 rec = (1-t.x-t.y)*GlintLayer(words,layers[b*count+a],uv,k,padded)
+                        + t.x*GlintLayer(words,layers[b*count+c],uv,k,padded)
+                        + t.y*GlintLayer(words,layers[d*count+a],uv,k,padded);
     float2 mean = asfloat(uint2(words[5*k+3],words[5*k+4]));
     return float3(rec.x, mean+rec.yz/max(1e-20,rec.x));
 }

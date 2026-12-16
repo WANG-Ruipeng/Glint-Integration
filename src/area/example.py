@@ -2,7 +2,8 @@
 
 import numpy as np
 
-from rectangle import conductor_response, face_mass, rectangle_contour, shade_faces
+from rectangle import (conductor_response, face_mass, peak_mask, rectangle_contour,
+                       refine_faces, shade_faces, texel_faces)
 
 
 def main():
@@ -39,6 +40,35 @@ def main():
     rgb = shade_faces([(uv, p)], view, contour, center, extent, (1, 1, 1), eta, k, .1)
     np.testing.assert_allclose(rgb, mass * conductor_response(mean, view, eta, k, .1))
     print(f"Six-chord area light: mass={mass:.9f}, linear RGB={rgb}")
+
+    # Equal masses of opposite normals merge at p = 0. A wide contour
+    # crossing the reflection horizon must instead use per-face optics.
+    faces = [(uv, np.tile([x, 0], (3, 1))) for x in (-.08, .08)]
+    material = (uv.mean(axis=0), (1, 1), 1, eta, k, .1)
+    merged = shade_faces(faces, view, square, *material)
+    np.testing.assert_allclose(merged, 2*flat_mass*conductor_response(normal, view, eta, k, .1))
+    unsafe = (8*square[0], square[1])
+    np.testing.assert_allclose(shade_faces(faces, view, unsafe, *material),
+                               shade_faces(faces, view, unsafe, *material, merge=False))
+
+    repaired = list(texel_faces(np.zeros((2, 2, 2)), 1, 1))
+    for _, face in repaired:
+        assert abs(np.linalg.det(face[1:]-face[0])) > 9.99e-7
+    image = [[.05, 0., .3, 0., .1], [0., 0., 0., 0., .1001]]
+    np.testing.assert_array_equal(peak_mask(image), [[1, 0, 0, 0, 1], [0, 0, 0, 0, 1]])
+    assert peak_mask(image, peak_height=True)[0, 2]
+
+    # For v = +Z, d(omega) = 4 dp. With p = UV and a nearly constant
+    # Gaussian, a perfectly reflecting metal recovers a quarter solid angle.
+    tri = np.array([[-.55, -.4], [.55, -.4], [0., .6]])
+    extent = np.array([1e4, 1e4])
+    exact = np.arctan(.5*.25/(2*np.sqrt(4 + .5**2 + .25**2)))
+    for sign in [-1, 1]:
+        refined = refine_faces([(tri, tri)], view, (0, 0, 2), (.5*sign, 0, 0),
+                               (0, .25, 0), (0, 0), extent, 1., 0., 1., 0.)
+        area = refined * (np.pi * np.prod(extent) / 4.5)
+        np.testing.assert_allclose(area, exact, rtol=2e-7)
+    print(f"Refined area {area[0]:.9f}, analytic quarter solid angle {exact:.9f}")
 
 
 if __name__ == "__main__":

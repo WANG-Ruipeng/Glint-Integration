@@ -1,54 +1,66 @@
-"""Extract a compact solar residual and the cells carrying its bilinear support."""
+"""Split a linear panorama at six vertices and export its 12 bilinear cells."""
 import argparse
 from pathlib import Path
 
 import numpy as np
 
 
-def build_solar_cells(rgb, fraction=0.01):
-    """Accept linear lat-long RGB samples. Longitude wraps at the image seam."""
+def build_solar_cells(rgb, *, interpolate=False):
+    """Sec. 4.2 maximizes integrated squared luminance. Sec. 5 interpolates sky."""
     rgb = np.asarray(rgb, dtype=np.float32)
-    if rgb.ndim != 3 or rgb.shape[-1] != 3 or min(rgb.shape[:2]) < 2:
-        raise ValueError("Expected a lat-long (height, width, 3) array")
-    if not np.isfinite(rgb).all() or np.any(rgb < 0) or not 0 < fraction <= 1:
-        raise ValueError("Expected finite nonnegative radiance and a fraction in (0, 1]")
-    height, width = rgb.shape[:2]
-    luminance = rgb @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float64)
-    rows, cols = np.nonzero(luminance > fraction * luminance.max())
+    if rgb.ndim != 3 or rgb.shape[-1] != 3 or rgb.shape[0] < 4 or rgb.shape[1] < 5:
+        raise ValueError("Expected linear lat-long RGB with a 5 x 4 or larger grid")
+    if not np.isfinite(rgb).all() or np.any(rgb < 0):
+        raise ValueError("Expected finite nonnegative radiance")
+    height = rgb.shape[0]
+    y = rgb @ np.array([.2126, .7152, .0722])
+    omega = -np.diff(np.cos(np.linspace(0, np.pi, height+1)))
+    energy = (y*y) * omega[:, None]
+    # Leave a border of one vertex on each side for bilinear interpolation.
+    windows = np.lib.stride_tricks.sliding_window_view(energy[1:-1, 1:-1], (2, 3))
+    scores = windows.sum(axis=(-1, -2))
+    top, left = np.unravel_index(scores.argmax(), scores.shape)
+    tile = np.s_[top:top+4, left:left+5]
     background = rgb.copy()
-    if rows.size:
-        top, bottom = rows.min() - 1, rows.max() + 1
-        if top < 0 or bottom >= height:
-            raise ValueError("Core touches a pole. Select a compact interior core or use distributed IBL.")
-        blend = ((rows - top) / (bottom - top))[:, None]
-        ring = (1 - blend) * rgb[top, cols] + blend * rgb[bottom, cols]
-        background[rows, cols] = np.minimum(rgb[rows, cols], ring)
-    residual = rgb - background
-    active = np.any(residual != 0, axis=2)
-    # A node influences the four cells meeting at that node.
-    horizontal = active | np.roll(active, -1, axis=1)
-    y, x = np.nonzero(horizontal[:-1] | horizontal[1:])
-    xy = np.stack((x, y), axis=1).astype(np.int32)
-    right = (x + 1) % width
-    corners = np.stack((residual[y, x], residual[y, right],
-                        residual[y+1, x], residual[y+1, right]), axis=1)
+    patch = background[tile]
+    if interpolate:
+        for j in (1, 2):
+            sky = (1-j/3)*patch[0, 1:4] + (j/3)*patch[3, 1:4]
+            patch[j, 1:4] = np.minimum(patch[j, 1:4], sky)
+    else:
+        patch[1:3, 1:4] = 0
+    core = rgb[tile] - patch
+    j, i = np.indices((3, 4)).reshape(2, -1)
+    xy = np.column_stack((left+i, top+j)).astype(np.int32)
+    corners = np.stack((core[j, i], core[j, i+1], core[j+1, i], core[j+1, i+1]), axis=1)
     return dict(background=background, cell_xy=xy, corner_rgb=corners)
 
 
 def self_check():
-    # Six bright vertices straddle the seam. Their 4 x 3 cell support wraps.
-    image = np.ones((12, 32, 3), dtype=np.float32)
-    image[5:7, [31, 0, 1]] = [250, 400, 800]
-    result = build_solar_cells(image)
-    np.testing.assert_array_equal(result["background"], np.ones_like(image))
-    assert len(result["cell_xy"]) == 12
-    residual = image - result["background"]
-    for (x, y), corners in zip(result["cell_xy"], result["corner_rgb"]):
-        for i, (dx, dy) in enumerate(((0, 0), (1, 0), (0, 1), (1, 1))):
-            np.testing.assert_array_equal(corners[i], residual[y+dy, (x+dx) % 32])
-    dark = build_solar_cells(np.zeros_like(image))
-    assert dark["corner_rgb"].shape == (0, 4, 3)
-    print("Solar split passed: 6 bright vertices, 12 bilinear cells across the seam")
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from src.solar.integrate import check_integrals, solar_chart
+
+    # The equatorial spot outweighs the brighter polar one in solid angle.
+    image = np.ones((20, 40, 3), dtype=np.float32)
+    image[1:3, 20:23] = 420
+    image[9:11, 10:13] = [250, 400, 800]
+    for interpolate in (False, True):
+        data = build_solar_cells(image, interpolate=interpolate)
+        np.testing.assert_array_equal(data["cell_xy"][0], (9, 8))
+        mid, basis = solar_chart(data, (0, 0, 1))
+        assert np.linalg.norm(mid) < 1 and abs(np.linalg.det(basis)) > 1e-8
+        sky = data["background"]
+        np.testing.assert_array_equal(sky[9:11, 10:13], float(interpolate))
+        assert data["corner_rgb"].shape == (12, 4, 3)
+        for (x, y), corners in zip(data["cell_xy"], data["corner_rgb"]):
+            np.testing.assert_array_equal(sky[y:y+2, x:x+2] + corners.reshape(2, 2, 3),
+                                          image[y:y+2, x:x+2])
+    image[9, 10] = [0, 2, .5]
+    np.testing.assert_array_equal(build_solar_cells(image, interpolate=True)["background"][9, 10],
+                                  [0, 1, .5])
+    check_integrals()
+    print("Solar split, 12 bilinear cells, affine chart and overlap quadrature passed")
 
 
 def main():
@@ -58,16 +70,15 @@ def main():
     bake = sub.add_parser("bake")
     bake.add_argument("image", type=Path, help="linear RGB lat-long .npy")
     bake.add_argument("output", type=Path, help="destination .npz")
-    bake.add_argument("--fraction", type=float, default=0.01,
-                      help="luminance threshold as a fraction of the image maximum")
+    bake.add_argument("--interpolate", action="store_true", help="Sec. 5 sky interpolation")
     args = parser.parse_args()
     if args.command == "check":
         self_check()
         return
-    result = build_solar_cells(np.load(args.image, allow_pickle=False), args.fraction)
+    result = build_solar_cells(np.load(args.image, allow_pickle=False), interpolate=args.interpolate)
     with args.output.open("wb") as stream:
         np.savez(stream, **result)
-    print(f"Wrote {len(result['cell_xy'])} active cells to {args.output}")
+    print(f"Wrote 12 cells from {result['cell_xy'][0]} to {args.output}")
 
 
 if __name__ == "__main__":

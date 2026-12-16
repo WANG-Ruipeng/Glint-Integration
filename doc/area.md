@@ -1,25 +1,29 @@
-# Rectangular light integration
+# Rectangular lights (Sec. 3)
 
-[Source code](../src/area/)
+[NumPy reference](../src/area/rectangle.py) | [Shader](../src/area/rectangle.hlsli) | [Numerical checks](../src/area/example.py)
 
-The CPU reference takes a rectangle, a view direction and triangles carrying UV positions and projected normals. It returns the linear RGB response of one pixel. Run the procedural example from the repository root with `python src/area/example.py` after installing NumPy.
+Run `python src/area/example.py` at the repository root. The example shades one triangle, tests peak selection, and compares the refined projected area with a known solid angle.
 
-`rectangle_contour` receives a lamp center relative to the shading point, two perpendicular half axes and a view direction in the local tangent frame (surface normal +Z). It projects the four physical edges to the half-vector plane, splits two opposite edges, measures each chord's midpoint sagitta and shifts the support line by two thirds of that displacement. Adjacent shifted supports delimit a six-chord proxy reusable across all faces.
+## Pixel inputs
 
-`face_mass` takes one triangle's three pairs of UV coordinates and three pairs of projected-normal coordinates. It clips the UV polygon against the footprint and the projected light, carrying both charts through each intersection. The clipped UV area and centroid give the first-pass Gaussian mass and mean projected normal. The footprint half extents equal three standard deviations. The Gaussian retains its original normalization after truncation. Concave, star-shaped contours use a fan partition and require a full-rank projected-normal map.
+Work in the receiver's tangent frame, with +Z along the macro normal. The lamp center is relative to the receiver. Its half axes are perpendicular vectors. The view points toward the camera. Each material face is a pair of 3 x 2 arrays of UV positions and projected unit normals (the tangent XY components). Use `texel_faces(normals, x, y)` to split an integer texel and regularize singular projected triangles. Supply UV positions and footprint half widths in texels. A half width equals three Gaussian standard deviations. The density retains its original normalization after clipping.
 
-`shade_faces` sums the per-face, centroid-weighted RGB response using conductor Fresnel and Smith–GGX masking. The example exercises reversed UV winding, empty overlap, an analytic clipped area and the closed-form normal-incidence reflectance. Optical constants, light radiance and explicit faces are supplied by the caller.
+## First pass
 
-This implementation illustrates the per-face first pass in double precision. Its domain is a rectangle fully above the horizon with a regular, star-shaped corrected contour. The research GPU renderer also has guarded support intersections, horizon fallbacks, angular candidate indexing, optional pixel-level optical merging, and a selective physical-edge peak refinement pass. Those stages and the reported GPU timings are outside this example's scope.
+1. Call `rectangle_contour(center, half_u, half_v, view)` once per pixel. It bisects the two physical edges parallel to the first axis, projects all six segments to half-vector XY and shifts each support line by two thirds of the signed midpoint height. The optional `chords` argument also accepts 4 or 8.
+2. For each triangle, `face_mass` clips to the pixel footprint and the corrected contour while carrying both charts. For a concave star-shaped contour it sums a partition into convex pieces. The UV area times the Gaussian at the centroid gives the face mass.
+3. `shade_faces` bounds the normal lift, view, incident cosine and reflected horizon over the contour box. If these remain positive, it evaluates conductor Fresnel, Smith masking and the directional factor once at the mass-weighted mean normal. Otherwise it evaluates them per face. Pass `merge=False` for the per-face control.
 
-## Shader integration
+## Selective refinement
 
-`rectangle.hlsli` implements the contour construction and per-face integration in HLSL FP32. Prepare the contour once with `GlintAreaBuildContour`, then pass each triangle to `GlintAreaFaceMass`. Supply finite inputs, perpendicular half axes, and projected normals strictly inside the unit disk. Both functions return a validity flag so the renderer can select its own fallback for unsupported configurations. Multiply the returned mass by the optical response at the mean normal and the emitted radiance, then sum over faces.
+Apply `peak_mask` to the first-pass **linear luminance** image. Supplement S1.6 uses threshold 0.05 and relative tolerance 0.002. Near ties enqueue their competing neighbors. The peak-height variant (`peak_height=True`) also checks every strict maximum above threshold.
 
-On a Windows SDK developer shell with DXC on the path, compile the one-thread caller from the repository root with:
+At each selected pixel **replace** the first pass with `refine_faces`. Give it the original physical lamp and all footprint faces. A first-pass contour can miss a strip that refinement needs. The procedure starts at the unshifted corners. Bisecting each edge gives a signed triangle between parent and child chords. Clipped fan triangles use seven-point Dunavant quadrature. Only the last subdivision receives weight 4/3, which implements the extrapolation from 8 and 16 segments per edge.
 
-```powershell
-dxc -T cs_6_0 -E main -Ges -WX -Fo "$env:TEMP/glint-area-example.dxil" src/area/example.hlsl
-```
+The numerical check takes a view along +Z, identity UV-to-normal map, unit reflectance and nearly uniform filter. The projected area then equals one quarter of the rectangle's solid angle, about 0.030087381 for this lamp.
 
-For the Python example's scene, upload three FP32 records `(0,0,-0.3,-0.2)`, `(1,0,0.4,-0.2)`, `(0,1,-0.3,0.45)` to structured buffer `t0` (16-byte stride), bind one writable float4 at `u0`, and dispatch (1,1,1). The Python reference predicts approximately `(0.320214, -0.00001721, -0.00000854, 1)` for the output. Shader compilation and Python numerical checks can run independently; the example leaves GPU resource binding and dispatch to the caller.
+## Scope
+
+The CPU example scans supplied faces directly. Use a rectangle wholly above the horizon and a regular, star-shaped corrected contour. Unsupported contours raise an error. The production renderer also has horizon fallbacks, angular indexing and GPU queue compaction.
+
+[The one-thread shader](../src/area/example.hlsl) demonstrates **first-pass geometry**. Upload three FP32 records `(0,0,-0.3,-0.2)`, `(1,0,0.4,-0.2)`, `(0,1,-0.3,0.45)` to `t0` (16-byte stride), bind one writable float4 at `u0`, and dispatch (1,1,1). The expected mass, projected mean and success flag are approximately `(0.320214, -0.00001721, -0.00000854, 1)`. The calling renderer supplies resource binding and dispatch.

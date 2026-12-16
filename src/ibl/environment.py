@@ -1,4 +1,4 @@
-"""Solid-angle mip generation and two-tap evaluation for distributed HDR IBL."""
+"""Illumination-guided footprint quadrature (Sec. 4.1)."""
 import argparse
 import math
 
@@ -8,6 +8,9 @@ if __package__:
     from .atlas import footprint
 else:
     from atlas import footprint
+
+
+LUMA = np.array([.2126, .7152, .0722])
 
 
 # Face index increases in the order +X, -X, +Y, -Y, +Z, -Z.
@@ -27,6 +30,8 @@ def pyramid(panorama, size=64):
         raise ValueError("expected finite nonnegative linear radiance")
     if size < 1 or size & (size-1):
         raise ValueError("cube size must be a power of two")
+    # Compute the raw second moment on the panorama, before interpolation.
+    env = np.concatenate([env, ((env @ LUMA)**2)[..., None]], axis=2)
     h, w = env.shape[:2]
     centers = 2*(np.arange(size)+.5)/size-1
     x, y = np.meshgrid(centers, centers)
@@ -51,7 +56,7 @@ def pyramid(panorama, size=64):
         size //= 2
         weighted = levels[-1]*omega[None, ..., None]
         omega = omega.reshape(size, 2, size, 2).sum(axis=(1, 3))
-        levels.append(weighted.reshape(6,size,2,size,2,3).sum(axis=(2,4))/omega[None,...,None])
+        levels.append(weighted.reshape(6,size,2,size,2,4).sum(axis=(2,4))/omega[None,...,None])
     return levels
 
 
@@ -68,7 +73,7 @@ def bilinear(cube, direction):
     pos = (uv+1)*size/2-.5
     cell = np.floor(pos).astype(int)
     f = pos-cell
-    rgb = np.zeros(3)
+    rgb = np.zeros(4)
     for dy, wy in enumerate((1-f[1], f[1])):
         for dx, wx in enumerate((1-f[0], f[0])):
             i, j = cell + (dx, dy)
@@ -85,10 +90,35 @@ def variance_lookup(levels, direction, variance):
     width2 = np.clip(1 + 12*max(0, variance), 1, levels[0].shape[1]**2)
     level = int(np.floor(.5*np.log2(width2)))
     f = (width2/(4**level)-1)/3
-    return (1-f)*bilinear(levels[level], direction) + f*bilinear(levels[min(level+1,len(levels)-1)],direction)
+    a = bilinear(levels[level], direction)
+    b = bilinear(levels[min(level+1, len(levels)-1)], direction)
+    return (1-f)*a + f*b, (b[:3]-a[:3]) @ LUMA
 
 
-def parent_taps(levels, h, vh, direction, view, cov, frame):
+def aluminium(cosine):
+    n = np.array([1.65700097,.88012516,.52108439]) + 1j*np.array([9.22131490,6.26778707,4.83566175])
+    t = np.sqrt(n**2-1+cosine**2)
+    rs = (cosine-t)/(cosine+t)
+    rp = (n**2*cosine-t)/(n**2*cosine+t)
+    return (abs(rs)**2+abs(rp)**2)/2
+
+
+def response(levels, q, view, cov, frame, roughness, fresnel, mass, parent_metric=None):
+    """Return contribution, ranking score and the metric for child mip widths."""
+    hz = math.sqrt(max(0, 1-q@q))
+    h = np.array([q[0], q[1], hz])
+    vh = view@h
+    reflected = 2*vh*h-view
+    if mass <= 0 or hz <= 0 or vh <= 0 or reflected[2] <= 0:
+        return np.zeros(3), -1., np.zeros(3)
+    def smith(z):
+        return 2*z/(z+math.sqrt(z*z+roughness**2*max(0,1-z*z)))
+    g = mass*smith(view[2])*smith(reflected[2])*vh/(view[2]*hz)
+    gain = g*np.broadcast_to(1 if fresnel is None else fresnel(vh), 3)
+    direction = reflected@frame
+    if parent_metric is not None:
+        light, _ = variance_lookup(levels, direction, parent_metric @ cov)
+        return gain*light[:3], 0., parent_metric
     face, chart_uv, den = chart(direction)
     scale = levels[0].shape[1]/2
     basis = FACES[face]
@@ -98,13 +128,43 @@ def parent_taps(levels, h, vh, direction, view, cov, frame):
     jacobian = chart_jacobian @ dr.T
     covariance = np.array([[cov[0], cov[1]], [cov[1], cov[2]]])
     projected = jacobian @ covariance @ jacobian.T
+    # Child variance is 0.5 tr(J Lambda J^T), using this parent's J.
+    gram = jacobian.T @ jacobian
+    metric = np.array([.5*gram[0,0], gram[0,1], .5*gram[1,1]])
+
+    # First-order shift for the optical factor (v dot h) / h_z.
+    grad = (dh @ view)/vh - dh[:,2]/hz
+    shift = jacobian @ covariance @ grad
+    center = direction + (shift @ basis[:2])*(den/scale)
     vals, axes = np.linalg.eigh(projected)
-    delta = (axes[:,1] @ basis[:2]) * (den/scale)*math.sqrt(max(0, vals[1]-vals[0]))
-    return .5*(variance_lookup(levels,direction-delta,vals[0]) + variance_lookup(levels,direction+delta,vals[0]))
+    delta = (axes[:,1] @ basis[:2])*(den/scale)*math.sqrt(max(0, vals[1]-vals[0]))
+    minus, dm = variance_lookup(levels, center-delta, vals[0])
+    plus, dp = variance_lookup(levels, center+delta, vals[0])
+    light = .5*(minus+plus)
+    variance = max(0., light[3]-(light[:3] @ LUMA)**2)
+    return gain*light[:3], (gain @ gain)**2 * variance * (dm*dm+dp*dp), metric
 
 
-def shade(atlas, levels, uv, widths, view=(0,0,1), frame=np.eye(3), roughness=.04, fresnel=None):
-    """Shade in a local tangent frame. Optional fresnel(cos_theta) returns RGB."""
+def distribute(children, tilt, center, local):
+    """Change the child fractions without moving their weighted centroid."""
+    z = local-center
+    inv = tilt[[0,1,1,2]].reshape(2,2)
+    D = tilt[[4,5,5,6]].reshape(2,2)
+    t = inv @ z
+    t /= np.sqrt(max(1, tilt[3]*(z@t)))
+    d = children[:,1:3]
+    return children[:,0]*np.maximum(0, 1+d@t), local+d-D@t
+
+
+def winners(scores):
+    groups = np.arange(128).reshape(4,16,2).transpose(1,0,2).reshape(16,8)
+    best = groups[np.arange(16), np.argmax(scores[groups], axis=1)]
+    return best[np.argsort(-scores[best], kind="stable")[:8]]
+
+
+def shade(atlas, levels, uv, widths, view=(0,0,1), frame=np.eye(3), roughness=.04,
+          fresnel=aluminium, refine=True):
+    """Shade one pixel. Set refine=False for the two-tap parent ablation."""
     view, frame = np.asarray(view, dtype=float), np.asarray(frame, dtype=float)
     if view.shape != (3,) or not np.isfinite(view).all() or np.linalg.norm(view) == 0:
         raise ValueError("expected finite nonzero local view")
@@ -113,25 +173,28 @@ def shade(atlas, levels, uv, widths, view=(0,0,1), frame=np.eye(3), roughness=.0
     if not np.isfinite(roughness) or roughness < 0:
         raise ValueError("expected nonnegative finite Smith roughness")
     view = view / np.linalg.norm(view)
-    result = np.zeros(3)
     if view[2] <= 0:
-        return result
-    def smith_g1(z):
-        return 2*z/(z+math.sqrt(z*z+roughness**2*max(0,1-z*z)))
+        return np.zeros(3)
     masses, centers = footprint(atlas, uv, widths)
-    for m, q, cov in zip(masses, centers, atlas["covariance"]):
-        hz = math.sqrt(max(0, 1-q@q))
-        if m <= 0 or hz <= 0:
-            continue
-        h = np.array([q[0], q[1], hz])
-        vh = view@h
-        reflected = 2*vh*h-view
-        if vh <= 0 or reflected[2] <= 0:
-            continue
-        optical = smith_g1(view[2])*smith_g1(reflected[2])*vh/(view[2]*hz)
-        light = parent_taps(levels, h, vh, reflected@frame, view, cov, frame)
-        result += m*optical*light*(1 if fresnel is None else fresnel(vh))
-    return result
+    covariance = atlas["covariance"]
+    parents, scores = np.zeros((128,3)), np.full(128, -1.)
+    metrics = np.zeros_like(parents)
+    for k in np.flatnonzero(masses):
+        parents[k], scores[k], metrics[k] = response(levels, centers[k], view, covariance[k],
+                                         frame, roughness, fresnel, masses[k])
+    if refine:
+        children, tilt, means = atlas["children"], atlas["tilt"], atlas["centers"]
+        for k in winners(scores):
+            if scores[k] < 0:
+                continue
+            fractions, q = distribute(children[k], tilt[k], means[k], centers[k])
+            fine = np.zeros(3)
+            for j in np.flatnonzero(fractions):
+                rgb, _, _ = response(levels, q[j], view, children[k,j,3:], frame,
+                                  roughness, fresnel, masses[k]*fractions[j], metrics[k])
+                fine += rgb
+            parents[k] = .5*(parents[k]+fine)
+    return parents.sum(0)
 
 
 if __name__ == "__main__":

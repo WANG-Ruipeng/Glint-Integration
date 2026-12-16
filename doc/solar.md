@@ -1,23 +1,44 @@
-# Compact solar highlights
+# Bilinear solar cores (Sec. 4.2)
 
-[Source code](../src/solar/)
+[Panorama split](../src/solar/prepare.py) | [Footprint integration](../src/solar/integrate.py) | [Cell shader](../src/solar/cell.hlsli)
 
-The outdoor method splits a compact group of bright panorama samples into a background and a positive RGB residual. For a linear RGB lat-long panorama, generate both parts with
+Run `python src/solar/prepare.py check` for numerical tests. To process your own linear RGB latitude-longitude panorama, use one of these two commands.
 
 ```sh
-python src/solar/prepare.py bake panorama.npy solar.npz --fraction 0.01
+python src/solar/prepare.py bake panorama.npy solar.npz
+python src/solar/prepare.py bake panorama.npy solar-reuse.npz --interpolate
 ```
 
-The threshold selects vertices above the given fraction of maximum luminance. For each selected vertex, interpolate between the two bordering background rows in that column, then clamp each channel to the input before subtracting. Use a threshold that isolates the solar highlight. A core crossing the longitude seam is supported. A selection reaching the first or last latitude row raises an error. Distributed lighting alone can use the cubemap path.
+## Splitting the input
 
-The output contains three arrays.
+The default (Sec. 4.2) selects the 3 x 2 vertex window maximizing the sum of squared luminance times texel solid angle. One border vertex on every side is required. Move the **entire RGB value** of each selected vertex into the core and zero it in the sky. Six vertices influence 12 bilinear cells. The outer border of the 5 x 4 core grid is zero.
 
-| Array | Layout | Meaning |
+The `--interpolate` variant is for the [ReSTIR experiment](restir.md) in Sec. 5. It interpolates the sky between the bordering rows of each column, capped by the input in each channel. Only the residual enters the core. Both splits reconstruct the original bilinear panorama before filtering. A compact light crossing the longitude seam requires rotating the panorama first and applying the corresponding rotation at shading time.
+
+| Array | Shape | Contents |
 | --- | --- | --- |
-| `background` | H × W × 3 float32 | Background RGB at the original texel centers. Use this as the environment for the background estimator. |
-| `cell_xy` | N × 2 int32 | Upper-left sample index of each active bilinear cell. The right neighbor of the last column wraps. |
-| `corner_rgb` | N × 4 × 3 float32 | Four residuals per cell ordered as (0,0), (1,0), (0,1), (1,1). |
+| `background` | H x W x 3 | Sky RGB for filtering or sampling |
+| `cell_xy` | 12 x 2 | Upper-left vertex of each cell, in row-major order |
+| `corner_rgb` | 12 x 4 x 3 | Core RGB in (0,0), (1,0), (0,1), (1,1) order |
 
-Sample index (x,y) corresponds to longitude `2π(x+0.5)/W` and colatitude `π(y+0.5)/H`. In this project the unit direction is `(sin θ sin φ, cos θ, -sin θ cos φ)`. Adjacent cells share corner samples. For the six-vertex procedural sun there are twelve cells, including the transition to zero residual.
+## Shading a footprint
 
-For each active cell, map a material triangle into its local affine chart. Pass its three XY chart coordinates to `GlintCellMoments` in [cell.hlsli](../src/solar/cell.hlsli). Pass the resulting integrals of 1, x, y and xy to `GlintSolarRGB` along with the four corner colors. The resulting RGB is integrated in chart area. Supply the chart-to-material area Jacobian and the material's footprint and optical weights to convert it to a shading contribution. Add the integrated core once to the background estimate. The included shader is the cell integration kernel; the renderer supplies the per-view chart and traverses the candidate faces.
+```python
+from src.solar.prepare import build_solar_cells
+from src.solar.integrate import solar_chart, shade_core, shade_sky
+
+cells = build_solar_cells(panorama)
+chart = solar_chart(cells, view, to_local)
+core = shade_core(faces, view, chart, cells["corner_rgb"], center_uv,
+                  half_extent, eta, extinction, alpha)
+sky = shade_sky(center_uv, half_extent, atlas, uv_response)
+rgb = sky + core
+```
+
+Use the [same faces and optical parameters as for a lamp](area.md). Supply a 3 x 3 rotation `to_local` from panorama directions to the receiver's tangent frame. Pixel (x,y) has longitude 2 pi (x+0.5)/W and colatitude pi (y+0.5)/H. Its direction is (sin(theta) sin(phi), cos(theta), -sin(theta) cos(phi)).
+
+Central differences on the projected 5 x 4 half-vector grid give one affine chart per pixel. The chart and the projected face must be nonsingular. Each clipped cell uses the signed edge moments of 1, s, t and st (Supplement S1.3). The absolute inverse Jacobian converts cell area to UV area. The shader exposes these moments through `GlintCellMoments` and the integrated RGB through `GlintSolarRGB`.
+
+For wide footprints, accumulate cell flux and evaluate the Gaussian and optics at the luminance-weighted mean of the overlap centroids on the face. If either half width falls below six texels, use three barycentric nodes per clipped triangle to integrate Gaussian times radiance and evaluate optics at each overlap's luminance centroid.
+
+The sky callbacks both use **only** `cells["background"]`. The zero-argument `atlas()` evaluates [IGFQ](ibl.md) at the receiver. The vectorized `uv_response(uv)` returns N x 3 optical-weighted radiance values at N x 2 unwrapped UV positions. The wrapper handles Gaussian weights and blends a 512-point lattice with the atlas using the product of two smoothsteps from 8 to 16 texels. The separate Sec. 5 experiment uses its own sky estimator.

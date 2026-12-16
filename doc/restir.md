@@ -1,37 +1,39 @@
-# Precomputation and reservoir reuse
+# Integrating with ReSTIR
 
-[Source code](../src/restir/)
+[NumPy reference](../src/restir/reuse.py) · [Procedural checks](../src/restir/check.py) · [HLSL helpers](../src/restir/reuse.hlsli)
 
-The area-light guide changes with the material footprint, view and light positions. Build it at each participating pixel. The optional environment-direction proposal depends only on the linear HDR image and can be built offline.
+Run `python src/restir/check.py` from the repository root. The example evaluates a scratched footprint, transports a panel ID, tests partial visibility and checks sky normalization. It exercises the estimator at a receiving pixel. A renderer supplies surface data, temporal reprojection, neighbor selection and shadow tests.
 
-## Area lights
+## Build a table of 16 panels (Sec. 5 and S3.1)
 
-1. Draw material-footprint samples. Give each reflected world-space ray its linear RGB throughput (including material response and lamp emission). `bin_panel_hits` intersects these rays with a regular coplanar grid and accumulates one RGB estimate per panel. The grid center, oriented basis, half-width and pitch are caller inputs.
-2. Call `panel_proposal` with these bins, the surface-to-center vectors, the unit shading normal and the unit view direction towards the camera. It blends normalized pilot luminance with a positive geometry-based proposal. With no pilot hits, the geometric proposal supplies all probabilities.
-3. Call `draw_panel` at each source. Keep the panel ID and its original reciprocal proposal probability. The renderer determines which fresh local, neighbor and reprojected history draws are eligible at the receiving surface.
-4. Pass those draws to `resample` with the **receiver's** proposal probability as the target. Evaluate the selected whole panel at that receiver and multiply its RGB integral by the returned weight.
+1. Work in the receiver's tangent frame. After facing and horizon checks, `possible` compares a projected half-vector disk with the normal boxes covering the footprint. Supply the bounding sphere of the entire array, including gaps. Keep the pixel if the bound is inconclusive.
+2. Call `budget(active)` with the number of surviving pixels. A nonempty queue uses 2,048 to 32,768 samples per pixel. Use a common random 2D shift with `lattice_offsets(n, pass_index, shift)` for passes 0 through 3. Multiply each returned offset by the footprint half extents and add its center. Offsets beyond three standard deviations have already been discarded.
+3. Interpolate the projected normal on each texture triangle. Reflect the view and evaluate [the optical response](area.md). Pass the directions and optical RGB weights to `panel_hits` with the original count `n`. For the square grid, the cross product of its two unit axes points toward the receiver. The function intersects the common plane, rejects gaps, quantizes the optical weights and multiplies each hit by its panel's radiance divided by `n`.
+4. `hits.table()` returns RGB sums `B` and probabilities `q` proportional to the Euclidean lengths of those sums. The empty table uses a uniform distribution and returns black. With visibility already known to be one, `B.sum(axis=0)` is the full finite integral.
 
-For `M` admitted proposals, the receiver selects source `i` in proportion to `w_i = h_receiver(light_i) / q_source_i(light_i)`. The final multiplier is `sum(w_i) / (M * h_receiver(winner))`. This is the paper's single-generation light-ID experiment. The implementation accepts complete panel integrals from the shading caller. Mesh loading, drawing material normals from a footprint, visibility tests and camera reprojection belong to that caller.
+## Reuse the ID and test visibility
 
-## Environment lighting
+Store the source ID and the table that generated it together. Each source draws with `rng.choice(16, p=q)`. The paper uses unit targets and incoming weights for RTXDI source selection. The set of eligible sources may depend on geometry. Selection must remain independent of their sampled IDs. The paper uses basic bias correction, history limit 20, four axial neighbors, relative depth threshold 0.1 and normal cosine threshold 0.95.
 
-For the background-plus-core method, draw fresh uniform material-footprint variates in the unit square and evaluate the background contribution. Use `SourceSample(uv, 1)` with `resample` at each source. A positive target such as floored luminance preserves support. Re-evaluate each selected UV in the receiver footprint, use its receiver target in another `resample`, and multiply the selected receiver background RGB by the returned weight. Add the separately integrated solar core once per receiver. Keep the imported reservoirs to one generation.
+Apply maximal coupling **once**, after spatial reuse. Given the selected source's panel ID `j` and probabilities `source_q`, and the receiver's local `hits`:
 
-The optional environment-direction baseline instead samples solid angle from an HDR table. To prepare that table, supply a row-major `(height, width, 3)` linear RGB NumPy image. Run from the repository root with NumPy installed.
+```python
+from src.restir.reuse import receive
 
-```sh
-python src/restir/environment.py my-environment.npy generated/env
+B, q = hits.table()
+winner = receive(j, source_q, q, *rng.random(2))
+open_rgb = B[winner] / q[winner]
+visible_rgb = hits.visible(winner, test, rng, visits=4, grid=4)
 ```
 
-`env-pdf.bin` contains one little-endian float4 (linear RGB and density per steradian) per texel. `env-alias.bin` contains one little-endian uint2 per texel (the bit pattern of a float32 cutoff and a uint32 alias index). Buffers have no header. Pass the image dimensions to the consumer. The guide integrates a tent in texel coordinates, then multiplies by the row's exact texel solid angle before constructing the alias table. All-black maps use a uniform spherical proposal. `sample_direction` draws a texel with the alias table and samples uniformly in solid angle within it.
+These are two alternative estimates. Keep `(winner, q)` for future reuse. The probability of keeping ID `j` is the smaller of one and `q[j] / source_q[j]`. A rejected draw is replaced from the positive part of `q - source_q`. The resulting ID follows `q`, so its reciprocal appears only once in shading.
 
-## Integration and checks
+For a single visibility test, omit `visits` and `grid`. The callback `test(endpoint)` returns a boolean for a receiver-local endpoint. Each contributing hit competes with rate equal to its RGB channel sum. For several visits, the code chooses a uniform phase inside the winning panel's probability interval, then spaces the visits evenly around the unit interval. It orders panels and cells in Morton order and tests one hit per visited cell. Repeated visits share that result. The paper also uses 16 visits with an 8 × 8 grid. Conditional on the finite table this recovers the expected visible sum. A scratch missed by all footprint samples remains missing.
 
-`reuse.hlsli` implements the streaming update and finalization in HLSL. The sample index can address a light ID or a caller-owned record of UV coordinates. For background ReSTIR, finalize each initial reservoir before reusing its selected candidate at another surface. Use a fresh uniform variate in `[0, 1)` with each update and strictly positive scalar targets.
+## Reuse the sky separately (Sec. 5 and S3.3)
 
-```sh
-python src/restir/check.py
-dxc -T cs_6_0 -E main src/restir/check_reuse.hlsl -Fo check_reuse.dxil
-```
+Use `build_solar_cells(rgb, interpolate=True)` from [solar preparation](../src/solar/prepare.py) to interpolate the sky across the solar vertices. Integrate the residual [solar cells](solar.md) separately.
 
-The numerical checks reconstruct the marginal texel distribution from the packed table, bin procedural rays, enumerate all light-draw and replacement outcomes against the exact sum of four panels, and verify background/core normalization on a constant field. The HLSL check compiles a two-source compute entry. These checks use procedural data and measure no rendering times.
+At each source, `sky_uv(shift)` produces 256 digitally shifted Sobol points. Map them through `sky_offsets` into the local footprint. Multiply the reflected **sky** radiance by the optical response and the retained Gaussian mass `MASS**2` (about 0.994608). Export one initial record with `sky_sample(uv, rgb, rng.random())`. Its score is luminance floored at 0.01 and its weight is the mean score divided by the selected score.
+
+Call `sky_with_sun(local_rgb, imports, evaluate, sun_rgb)` with the receiver's 256 sky contributions and up to five initial records from four axial neighbors and the preceding pass. Accept in-bounds foreground sources with normal cosine at least 0.95. The callback `evaluate(uv)` remaps an imported unit-square point to this receiver and evaluates the same sky integrand. Each imported record counts once in the denominator. Add the integrated sun once after averaging.

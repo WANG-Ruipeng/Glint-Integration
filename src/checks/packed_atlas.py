@@ -12,10 +12,15 @@ from pack import pack
 def check():
     y, x = np.mgrid[:16, :32]
     normals = np.stack((0.2*np.sin(2*np.pi*x/32), 0.1*np.cos(2*np.pi*y/16)), axis=-1)
-    atlas = bake(normals, clusters=5)
+    atlas = bake(normals)
     packed = pack(atlas)
     count, padded = packed["parents"], packed["padded_parents"]
-    assert count == 5 and padded == 8
+    assert count == padded == 128
+    assert packed["children"].shape == (128,8,6)
+    assert packed["tilt"].shape == (128,7)
+    for key in ("children","tilt","covariance"):
+        assert np.isfinite(packed[key]).all() and packed[key].dtype == np.dtype("<f4")
+        np.testing.assert_allclose(packed[key], atlas[key], rtol=1e-6, atol=1e-12)
     words = packed["words"]
     header = words[:5*padded].view("<f4").reshape(padded, 5)
     np.testing.assert_allclose(header[:count, 3:], atlas["centers"], atol=1e-7)

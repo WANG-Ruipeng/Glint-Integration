@@ -1,57 +1,58 @@
-# Distributed environment lighting
+# Illumination-guided footprint quadrature (Sec. 4.1)
 
-[Source code](../src/ibl/)
+[Material bake](../src/ibl/atlas.py) | [Environment and shading](../src/ibl/environment.py) | [Shader](../src/ibl/igfq.hlsl) | [Tests](../src/ibl/demo.py)
 
-This NumPy reference bakes an explicit material into a light-independent parent-cluster atlas. It evaluates the two-tap parent rule from the distributed HDR method. A camera move, an environment change or a new tangent frame uses the same material bake.
+Run `python src/ibl/demo.py` from the repository root. The demo shades the same footprint with and without refinement. It checks a flat mirror, a black and white illumination boundary, scale interpolation, group selection and child mass and centroid conservation.
 
-Run the procedural check from the repository root.
+## Bring your own material and lighting
 
-```sh
-python src/ibl/demo.py
-```
+Use a periodic float array of projected unit normals in `normals.npy` with shape `(H,W,2)`. Both dimensions must be powers of two. Supply signed tangent-space XY components strictly inside the unit disk. Start at 32 by 32 or 64 by 64. A 1024 by 1024 bake stores about 2.7 GiB of float atlas layers and needs additional working memory.
 
-## Bake personal inputs
-
-Supply a periodic floating-point normal field of shape `(height, width, 2)` in NumPy's `.npy` format. Store signed tangent-space XY components of unit normals on the upper hemisphere. Dimensions must be powers of two and at least two. For a normal map encoded as RGB colors, decode and normalize according to its tangent convention before storing XY. Supply the HDR as an `(H, W, 3)` equirectangular panorama in scene-linear radiance. Its vertical axis points toward world +Y at the top and longitude zero points toward −Z at the horizontal seam.
+Use nonnegative linear RGB in a latitude-longitude `panorama.npy` with shape `(H,W,3)`. The top points along world +Y and the longitude seam lies at -Z. The paper uses 512 texels per cube edge. The example uses 64 to keep allocations small.
 
 ```sh
-python src/ibl/atlas.py normals.npy material.npz --clusters 16
-python src/ibl/environment.py panorama.npy environment.npz --size 64
+python src/ibl/atlas.py normals.npy material.npz
+python src/ibl/environment.py panorama.npy lighting.npz --size 64
 ```
-
-Each texel contributes eight subtriangle samples. Deterministic median splits along the highest-variance projected-normal coordinate establish the directional partition. The bake measures each parent's global mean and covariance using all samples. Each 2×2-texel source cell accumulates mass and first moment; periodic, separable convolution integrates the three-sigma Gaussian over each cell. The spatial node spacing increases with filter width. A 1024² input uses the seven half-widths 0.5, 8, 16, 32, 64, 128 and 256 texels and spacings 2, 4, 4, 8, 8, 16 and 32. A small material uses the prefix whose support fits within half its smaller dimension.
-
-## Use the baked tables
 
 ```python
 import numpy as np
 from src.ibl.environment import shade
 
-with np.load("material.npz", allow_pickle=False) as atlas, np.load("environment.npz", allow_pickle=False) as env:
-    mips = [env[f"mip_{i}"] for i in range(len(env.files))]
-    rgb = shade(atlas, mips, uv=(12.25, 8.5), widths=(4, 8), view=(0, 0, 1))
+with np.load("material.npz") as material, np.load("lighting.npz") as lighting:
+    mips = [lighting[f"mip_{i}"] for i in range(len(lighting.files))]
+    rgb = shade(material, mips, uv=(12.25, 8.5), widths=(4, 8), view=(0, 0, 1))
     print(rgb)
 ```
 
-`uv` and three-sigma support half-widths are in source texels. Queries wrap UV coordinates and clamp widths to the stored range. The runtime interpolates mass and its weighted normal displacement at four spatial points and four adjacent scale pairs. Each parent uses the resulting local center for reflection. The cubemap face Jacobian maps its global covariance to a major-axis tap pair and a minor-axis mip variance. Mips preserve solid-angle-weighted energy per face. The default optical factor uses Smith masking with roughness 0.04 and unit Fresnel reflectance. Pass `fresnel(cos_theta)` to supply an RGB material response and `frame` to supply tangent, bitangent and normal as rows in environment coordinates.
+UV and three-sigma half-widths are in texels. The view points toward the camera in the local frame. The rows of `frame` give tangent, bitangent and normal in environment space. The default response uses aluminum Fresnel and Smith roughness 0.04. Set `fresnel=None` for a unit reflector or supply a function of the view-half cosine. Set `refine=False` to evaluate only the parent directions.
 
-The float32 `layer_Y_X` arrays have layout [spatial Y, spatial X, parent, (mass, mass-weighted delta X, mass-weighted delta Y)]. Deltas are relative to `centers`. `covariance` stores XX, XY and YY. This CPU layout and input-fitted partition support inspection and do not require the historical model binaries. Float atlases can be large: about 2.7 GiB of layer data alone at 1024² with 128 parents. Start with 32² or 64² inputs. This path covers the parent two-tap rule. The adaptive four-child refinement, production GPU performance measurements and direct solar-core integral are separate techniques.
+For a compact sun, use the [solar split](solar.md) first. Filter only the sky, bake the material with `--outdoor`, and use `shade_sky` in [integrate.py](../src/solar/integrate.py) to blend with direct UV quadrature. The outdoor atlas requires at least 32 texels on each axis.
 
-## Packed atlas on the GPU
+## Mapping to Supplement S2.1
 
-From the repository root, pack the float atlas and compile the single-probe example with the Windows SDK DirectX Shader Compiler.
+1. The bake uses the [same regularized triangles](area.md) as the area-light integrator. Eight subtriangle centroids per texel enter a warped 512 by 512 normal grid. Each occupied bin uses the nearest of the [128 fixed prototypes](../src/ibl/prototypes.csv). For each parent, 2 by 2 texel cells store mass and the first moment relative to its mean.
+2. The bake fits integrated Gaussian kernels with a periodic linear position basis and a linear width basis, weighted uniformly in log width. Room uses half-widths 0.5, 8, 16, 32, 64, 128 and 256. The outdoor atlas uses the five intermediate widths. Small textures omit widths above half the shorter axis. At runtime a scale triangle chooses three layers, each interpolated at four spatial nodes. Interpolate mass and the first moment before dividing. Normalize the total to the retained Gaussian mass.
+3. Project the residual covariance onto the cubemap face. The two filters share the minor variance, with separation along the major axis and a first-order shift for optical weighting. Compute luminance squared **before** resampling the panorama. Store it in alpha and filter all four channels with the same solid-angle weights.
+4. Rank each parent by `dot(g,g)^2 * V * (dm^2 + dp^2)`. Here `g` is mass times RGB optical weight, `V` is filtered luminance variance and `dm,dp` are differences between adjacent mip levels at the two taps. Parent `k` belongs to group `(k % 32) // 2`. Keep the top eight of the 16 group winners. The child tilt preserves mass and local centroid. Give the child sum and parent pair equal weight. The atlas uses at most 128 x 2 + 8 x 8 = 320 directions.
+
+This compact bake derives eight children per parent from three deterministic median splits on the input normals. It estimates between-centroid covariance at the fitted nodes, projects residual covariance onto the positive semidefinite cone and uses a pseudoinverse on degenerate axes. It rebuilds the material statistics for the supplied input. The original Wu-specific child tables and per-frame GPU measurements are outside this numerical example.
+
+## Single-pixel HLSL example
 
 ```sh
 python src/ibl/pack.py material.npz material-packed.npz
-dxc -T cs_6_0 -E main -Ges -I src/ibl -Fo t2_example.dxil src/ibl/t2_example.hlsl
+dxc -T cs_6_0 -E main -Ges -Fo igfq.dxil src/ibl/igfq.hlsl
 ```
 
-| Binding | Data |
-|---|---|
-| t0, t1, t2 | Packed `words` (uint32), `layers` (4 uint32 per record), `supports` (float32). |
-| t3 | Packed file's `covariance` array. Use a 12-byte structured buffer stride for its XX, XY, YY components. |
-| t4, s0 | Linear-float cubemap with the baked mip levels, plus a bilinear sampler permitting all LODs. For an RGBA float texture, expand the stored RGB to RGBA with alpha 1. D3D face order is +X, −X, +Y, −Y, +Z, −Z. |
-| b0 | Six 16-byte rows, in the order declared by `Probe`. Set counts from the packed file's `parents`, `padded_parents` and number of supports. UV is normalized, widths are three-sigma half-widths in texels, and the tangent frame rows are orthonormal environment-space vectors. |
-| u0 | One float4 storing linear RGB and total decoded parent mass before renormalization. |
+Bind these arrays from the packed file, then dispatch one workgroup. The shader evaluates the ranking serially for readability. Floating-point packing, cubemap seam filtering and hardware interpolation can change the result relative to NumPy.
 
-Dispatch one workgroup with a nonzero local view and nonnegative Smith roughness. `GlintParentRadiance` in `two_tap.hlsli` returns filtered incident radiance and the optical angles. The caller supplies material weighting, so an engine can evaluate its own RGB Fresnel while keeping the atlas unchanged. The example uses unit Fresnel and the same Smith term as the CPU path. It samples both major-axis endpoints, interpolating adjacent mips by variance with squared width `1 + 12 * minorVariance` in base-face texels. The CPU and GPU paths share the cubemap convention, while a hardware cubemap sampler controls seam filtering in the GPU path.
+| Binding | Data |
+| --- | --- |
+| t0, t1, t2 | `words` (uint), `layers` (uint4) and `supports` (float) |
+| t3 | `covariance` (XX, XY, YY), 12 bytes per parent |
+| t4, s0 | RGBA cubemap in Direct3D face order and a bilinear sampler permitting all mips |
+| t5 | `children` in parent-major order, 24 bytes per child for fraction, XY offset and symmetric covariance |
+| t6 | `tilt`, 28 bytes per parent for inverse F, squared radius and D |
+| b0 | Six 16-byte rows as declared in `Probe`. Set both parent counts to 128, the support count to the length of `supports` and use normalized UV |
+| u0 | One float4 containing linear RGB and total decoded mass before normalization |
