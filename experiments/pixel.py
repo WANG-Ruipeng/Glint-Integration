@@ -7,23 +7,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.area.rectangle import (conductor_response, rectangle_contour, refine_faces,
                                 shade_faces, texel_faces)
-from src.restir.reuse import lattice_offsets, panel_hits, receive
-
-
-def reflections(faces, uv, view, metal):
-    """Interpolate the same two triangles per texel as the boundary integrator."""
-    p = np.full_like(uv, np.nan)
-    # The two affine maps agree on each shared edge of this fixture.
-    for corners, normals in faces:
-        a, b, c = corners
-        st = (uv - a) @ np.linalg.inv([b-a, c-a])
-        inside = (st >= 0).all(axis=1) & (st.sum(axis=1) <= 1)
-        p[inside] = normals[0] + st[inside] @ (normals[1:] - normals[0])
-    if not np.isfinite(p).all():
-        raise ValueError("Footprint samples outside the supplied faces")
-    h = np.column_stack((p, np.sqrt(1 - (p*p).sum(axis=1))))
-    rays = 2 * (h @ view)[:, None] * h - view
-    return rays, np.array([conductor_response(xy, view, *metal) for xy in p])
+from src.restir.reuse import normal_disk, panel_hits, receive, shadow_samples
 
 
 def pixel():
@@ -41,28 +25,37 @@ def pixel():
     first = shade_faces(faces, view, contour, uv, widths, radiance, *metal)
     refined = refine_faces(faces, view, center, *axes, uv, widths, radiance, *metal)
 
-    # Split the very same lamp into a gapless 4 x 4 grid. A displaced receiver
-    # sees the same lamp at a different relative position.
-    n, shift = 2048, [.317, .712]
+    # A displaced neighbor sees a different panel distribution.
+    def sample(location, k):
+        disk, radius = normal_disk(view, location, np.sqrt(2))
+        bounds = [disk-radius, disk+radius]
+        n, p, weight = shadow_samples(faces, uv, widths, bounds, [.317, .712], pass_index=k)
+        h = np.column_stack((p, np.sqrt(1-(p*p).sum(axis=1))))
+        rays = 2*(h @ view)[:, None]*h-view
+        optical = np.array([conductor_response(xy, view, *metal) for xy in p])
+        return panel_hits(n, rays, weight[:, None]*optical, location, axes, .25, .5, radiance)
+
+    def lit(point):
+        # A vertical strip halfway to the light blocks |x| < 0.1.
+        return abs(.5*point[0]) >= .1
+
     rng = np.random.default_rng(37)
-    sums, estimates = [], []
+    sums, blocked, estimates = [], [], []
     for k in range(4):
-        samples = uv + widths * lattice_offsets(n, k, shift)
-        rays, optical = reflections(faces, samples, view, metal)
-        hits = panel_hits(n, rays, optical, center, axes, .25, .5, radiance)
+        hits = sample(center, k)
         bins, q = hits.table()
-        neighbor = panel_hits(n, rays, optical, center + [.4, 0, 0], axes, .25, .5, radiance)
-        _, source = neighbor.table()
+        _, source = sample(center + [.4, 0, 0], k).table()
         j = receive(rng.choice(16, p=source), source, q, *rng.random(2))
-        estimates.append(bins[j] / q[j])
         sums.append(bins.sum(axis=0))
+        blocked.append(hits.rgb[[lit(p) for p in hits.endpoint]].sum(axis=0))
+        estimates.append(hits.visible(j, lit, rng))
 
     panel_mean = np.mean(sums, axis=0)
-    print("Single lamp, six chords        ", first.round(6))
-    print("Single lamp, refined boundary  ", refined.round(6))
-    print("16 panels, four-pass table sum ", panel_mean.round(6))
-    print("16 panels, four reused draws   ", np.mean(estimates, axis=0).round(6))
-    # This is a numerical check on this fixture, not a general error bound.
+    print("Single lamp, six chords       ", first.round(6))
+    print("Single lamp, refined boundary ", refined.round(6))
+    print("16 panels, no blocker         ", panel_mean.round(6))
+    print("Strip, test every hit         ", np.mean(blocked, axis=0).round(6))
+    print("Strip, reuse and four strata  ", np.mean(estimates, axis=0).round(6))
     np.testing.assert_allclose(panel_mean, refined, rtol=.015)
 
 

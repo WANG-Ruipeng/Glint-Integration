@@ -1,44 +1,33 @@
 # Bilinear solar cores (Sec. 4.2)
 
-[Panorama split](../src/solar/prepare.py) | [Footprint integration](../src/solar/integrate.py) | [Cell shader](../src/solar/cell.hlsli)
+[Split the panorama](../src/solar/prepare.py) · [Integrate a footprint](../src/solar/integrate.py) · [Shader](../src/solar/cell.hlsli)
 
-Run `python src/solar/prepare.py check` for numerical tests. To process your own linear RGB latitude-longitude panorama, use one of these two commands.
-
-```sh
-python src/solar/prepare.py bake panorama.npy solar.npz
-python src/solar/prepare.py bake panorama.npy solar-reuse.npz --interpolate
-```
-
-## Splitting the input
-
-The default (Sec. 4.2) selects the 3 x 2 vertex window maximizing the sum of squared luminance times texel solid angle. One border vertex on every side is required. Move the **entire RGB value** of each selected vertex into the core and zero it in the sky. Six vertices influence 12 bilinear cells. The outer border of the 5 x 4 core grid is zero.
-
-The `--interpolate` variant is for the [ReSTIR experiment](restir.md) in Sec. 5. It interpolates the sky between the bordering rows of each column, capped by the input in each channel. Only the residual enters the core. Both splits reconstruct the original bilinear panorama before filtering. A compact light crossing the longitude seam requires rotating the panorama first and applying the corresponding rotation at shading time.
-
-| Array | Shape | Contents |
-| --- | --- | --- |
-| `background` | H x W x 3 | Sky RGB for filtering or sampling |
-| `cell_xy` | 12 x 2 | Upper-left vertex of each cell, in row-major order |
-| `corner_rgb` | 12 x 4 x 3 | Core RGB in (0,0), (1,0), (0,1), (1,1) order |
-
-## Shading a footprint
+For an outdoor panorama, separate compact sources before building the [sky cubemap](ibl.md). The sky and the integrated cores add in linear RGB.
 
 ```python
+from src.ibl.environment import pyramid, shade
 from src.solar.prepare import build_solar_cells
-from src.solar.integrate import solar_chart, shade_core, shade_sky
+from src.solar.integrate import shade_core
 
 cells = build_solar_cells(panorama)
-chart = solar_chart(cells, view, to_local)
-core = shade_core(faces, view, chart, cells["corner_rgb"], center_uv,
-                  half_extent, eta, extinction, alpha)
-sky = shade_sky(center_uv, half_extent, atlas, uv_response)
-rgb = sky + core
+levels = pyramid(cells["background"], size=512)
+sky = shade(material, levels, uv, widths, view, frame, roughness)
+sun = shade_core(faces, view, cells, uv, widths, eta, extinction, roughness, frame)
+rgb = sky + sun
 ```
 
-Use the [same faces and optical parameters as for a lamp](area.md). Supply a 3 x 3 rotation `to_local` from panorama directions to the receiver's tangent frame. Pixel (x,y) has longitude 2 pi (x+0.5)/W and colatitude pi (y+0.5)/H. Its direction is (sin(theta) sin(phi), cos(theta), -sin(theta) cos(phi)).
+Use the same tangent frame and conductor for both terms. The rows of `frame` rotate world directions into local coordinates. The UV coordinates of the [material faces](area.md), footprint center and half-widths here use 1/1024 of a texture period. Rescale texel coordinates for maps of other sizes. Supply faces intersecting the footprint with nonsingular projected normals.
 
-Central differences on the projected 5 x 4 half-vector grid give one affine chart per pixel. The chart and the projected face must be nonsingular. Each clipped cell uses the signed edge moments of 1, s, t and st (Supplement S1.3). The absolute inverse Jacobian converts cell area to UV area. The shader exposes these moments through `GlintCellMoments` and the integrated RGB through `GlintSolarRGB`.
+## Windows
 
-For wide footprints, accumulate cell flux and evaluate the Gaussian and optics at the luminance-weighted mean of the overlap centroids on the face. If either half width falls below six texels, use three barycentric nodes per clipped triangle to integrate Gaussian times radiance and evaluate optics at each overlap's luminance centroid.
+The split ranks 3 × 2 windows by summed squared RGB norm weighted by texel solid angle. It wraps longitude and skips the pole rows. Each selection moves six vertices into the core and zeros them in the sky. Selection stops after three windows or when both shares of the original panorama fall below 1.5% of squared RGB and 0.5% of channel sum. If the first captures at least 90% of squared RGB, only one more window with at least 1.5% of squared RGB can qualify.
 
-The sky callbacks both use **only** `cells["background"]`. The zero-argument `atlas()` evaluates [IGFQ](ibl.md) at the receiver. The vectorized `uv_response(uv)` returns N x 3 optical-weighted radiance values at N x 2 unwrapped UV positions. The wrapper handles Gaussian weights and blends a 512-point lattice with the atlas using the product of two smoothsteps from 8 to 16 texels. The separate Sec. 5 experiment uses its own sky estimator.
+`python src/solar/prepare.py bake panorama.npy solar.npz` stores the sky as `background`, the first selected vertex (column, row) of each window as `origins`, and its 2 × 3 RGB samples as `vertices`. For the [controlled ReSTIR comparison](restir.md) only, `--interpolate` fills one window from its bordering rows, caps each channel by the input and stores the residual.
+
+## Integrating the six vertices
+
+A zero border extends each block to 5 × 4 vertices spanning 12 bilinear cells. The central differences of their projected half-vectors give one affine map per window. Each interior vertex contributes a separable tent. Integrating the six tents together groups shared terms across cells.
+
+`tent_moments` and `GlintTentMoments` use Green's theorem on the clipped polygon. Within a row, nearly vertical edges use Simpson's rule. The other edges split at column knots, where three-point Gaussian quadrature integrates each polynomial exactly. For one window we use the luminance centroid of the integrated tents. For several we use their vertex positions weighted by integrated luminance. We convert area to UV and evaluate the Gaussian and optical response once per face and window.
+
+Run `python src/solar/prepare.py check` for split, seam and integral checks.

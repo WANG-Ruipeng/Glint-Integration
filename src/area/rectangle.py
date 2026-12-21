@@ -22,8 +22,9 @@ def projected_faces(normals, x, y):
     a, b, c, d = normals[y, x], normals[y, right], normals[down, x], normals[down, right]
     # Both singular triangles use the top-right vertex as the shared anchor.
     for p, q, r, sign in ((a, b, c, 1), (d, c, b, -1)):
-        v, w = q-p, r-p
-        singular = (abs(v[..., 0]*w[..., 1] - v[..., 1]*w[..., 0]) < 1e-6)[..., None]
+        # Match the shader's subtraction order at the FP32 degeneracy threshold.
+        v, w = (p-r, q-r) if sign > 0 else (r-p, q-p)
+        singular = (abs(v[..., 0]*w[..., 1] - v[..., 1]*w[..., 0]) < np.float32(1e-6))[..., None]
         dx, dy = sign*.000537284965911771, .0003102016197007
         fan = np.array([[0, 2*dy], [dx, -dy], [-dx, -dy]], dtype=np.float32)
         yield tuple(np.where(singular, b+offset, vertex)

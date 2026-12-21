@@ -44,31 +44,31 @@ def area(data):
 
 
 def environment(data):
-    print("Sec. 6.2       GPU ms / repeat   worst spatial (%)   mean temporal (%)")
     frames = data["hdr"]
-    timing = np.median(data["hdr_ms"], axis=-1)
+    timing = np.median(data["hdr_ms"], axis=-1).mean(axis=1)
     worst = frames[:, :, :3].max(axis=(1, 2))
     temporal = frames[:, 1:, 3].mean(axis=1)
-    check(timing[:, 0], [.604, .592, 1.294], 3)
-    check(worst, [1.144, 1.066, 1.224], 3)
-    check(temporal, [5.840, 5.542, 4.165], 3)
-    for i, method in enumerate(("Room spread", "Room IGFQ", "Sun IGFQ")):
-        a, b = timing[i]
-        print(f"{method:14} {a:.3f} / {b:.3f}         {worst[i]:.3f}               {temporal[i]:.3f}")
-    peaks, lost, strong, missed = frames[2, :, 4:].sum(axis=0)
+    check(timing, [.530, .836], 3)
+    check(worst, [.718, 1.216], 3)
+    check(temporal, [4.003, 4.169], 3)
+    for i, name in enumerate(("Room", "Kloofendal")):
+        print(f"Sec. 6.2  {name}: {timing[i]:.3f} ms, spatial {worst[i]:.3f}%, temporal {temporal[i]:.3f}%")
+    peaks, lost, strong, missed = frames[1, :, 4:].sum(axis=0)
     recall = 100 * (1 - np.array([lost / peaks, missed / strong]))
-    check(recall, [94.71, 99.10], 2)
-    print(f"Kloofendal peak recall: {recall[0]:.2f}% overall, {recall[1]:.2f}% strong")
+    check(recall, [95.61, 99.39], 2)
+    print(f"Fig. 13  Kloofendal peak recall: {recall[0]:.2f}% overall, {recall[1]:.2f}% strong")
 
 
 def solar(patch):
-    # Table 2 uses the interpolated sky (Sec. 5). The patch starts at (612,132).
+    # Table 2 uses the interpolated sky of Sec. 5. The patch starts at (612,132).
     cells = build_solar_cells(patch, interpolate=True)
-    corners = cells["corner_rgb"].astype(float)
-    upper, lower = corners[:, :2].mean(axis=1), corners[:, 2:].mean(axis=1)
+    np.testing.assert_array_equal(cells["origins"], [[1, 1]])
+    core = (patch - cells["background"]).astype(float)
+    horizontal = .5*(core[:, :-1]+core[:, 1:])
+    upper, lower = horizontal[:-1].reshape(12, 3), horizontal[1:].reshape(12, 3)
     nodes, weights = np.polynomial.legendre.leggauss(24)
     t = (nodes + 1) / 2
-    theta = (132 + cells["cell_xy"][:, 1:2] + .5 + t) * np.pi / 512
+    theta = (132 + np.arange(12)[:, None]//4 + .5 + t) * np.pi / 512
     domega = (2*np.pi/1024) * (np.pi/512) * np.sin(theta) * (weights/2)
     rgb = upper[:, None] + (lower - upper)[:, None] * t[None, :, None]
     flux = (rgb * domega[..., None]).sum(axis=1)
@@ -93,23 +93,32 @@ def reuse(data):
     check(error[0], 149.06, 2)
     check(error[1], .912, 3)
     check(ms, [5.555, .422], 3)
-    print(f"Fig. 13  Kettle, first pass: {error.round(3)}% in {ms.round(3)} ms")
+    print(f"Fig. 14  Kettle, first pass: {error.round(3)}% in {ms.round(3)} ms")
     error, ms = metrics(four)
     check(error[:, 0], [94.85, 153.36, 171.76, 88.20, 245.06], 2)
     check(error[:, 1], [.328, .172, .142, .026, .043], 3)
     check(ms, [[22.569, 1.682], [6.921, .455], [3.233, .165], [1.755, .309], [2.219, .233]], 3)
-    print("Fig. 14a  Four passes, RTXDI Point and panel sampling")
+    print("Fig. 15a  Four passes, RTXDI Point and panel sampling")
     for i, name in enumerate(("Kettle", "Helmet", "Teapot", "Camera", "Lens detail")):
         print(f"{name:12} RGB {error[i,0]:6.2f}% / {error[i,1]:.3f}%"
               f"   GPU {ms[i,0]:6.3f} / {ms[i,1]:.3f} ms")
     speedup = np.median(four[:, 0, :, 2] / four[:, 1, :, 2])
     check(speedup, 13.42, 2)
     print(f"Median paired speedup over 30 pairs: {speedup:.2f}x")
-    error, ms = metrics(data["blockers"])
-    check(error, [[168.54, 52.03, 24.46, 10.48], [153, 40.39, 16.11, 7]], 2)
-    check(ms, [[3.041, .123, .145, .184], [3.135, .124, .145, .184]], 3)
-    for i, name in enumerate(("Strip", "Square")):
-        print(f"Fig. 14b  {name}, point / 1 / 4 / 16 tests: {error[i].round(2)}%")
+    error, ms = metrics(data["fixed"])
+    # Rows in Table S5 are means of per-setting medians.
+    values = np.stack([np.r_[error[s].mean(0), ms[s].mean(0)] for s in (slice(7), slice(7, 12))])
+    check(values[:, :3], [[24.91, 22.92, 22.03], [24.71, 22.95, 21.77]], 2)
+    check(values[:, 3:], [[9.284, 4.432, 4.477], [28.342, 14.803, 15.045]], 3)
+    for name, row in zip(("720p", "1080p"), values):
+        print(f"Table S5  {name} Cells / equal / by color: {row[:3].round(2)}%, {row[3:].round(3)} ms")
+
+    adaptive = data["adaptive"]
+    groups = [adaptive[:13], adaptive[13:21], adaptive[21:], adaptive]
+    means = np.stack([g.mean(0) for g in groups])
+    check(means, [[16.04, 13.22, 59.59, 34.17], [17.18, 14.64, 5.32, 5.12],
+                  [7.68, 7.48, 6.64, 6.85], [15.71, 13.21, 36.11, 21.69]], 2)
+    print(f"Fig. 15b  4K Cells / Adaptive: {means[-1, :2].round(2)}%, {means[-1, 2:].round(2)} ms")
     point_ms, cell_ms, point_error, cell_error = data["bunny"].T
     reductions = 100 * (1 - cell_error / point_error)
     check(np.median(reductions), 82.99, 2)

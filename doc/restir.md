@@ -1,34 +1,39 @@
-# Integrating with ReSTIR
+# Panel integration with ReSTIR
 
-[NumPy reference](../src/restir/reuse.py) · [Procedural checks](../src/restir/check.py) · [HLSL helpers](../src/restir/reuse.hlsli)
+[NumPy reference](../src/restir/reuse.py) · [Checks](../src/restir/check.py) · [HLSL helpers](../src/restir/reuse.hlsli)
 
-Run `python src/restir/check.py` from the repository root. The example evaluates a scratched footprint, transports a panel ID, tests partial visibility and checks sky normalization. It exercises the estimator at a receiving pixel. A renderer supplies surface data, temporal reprojection, neighbor selection and shadow tests.
+Run `python src/restir/check.py` from the repository root. The renderer supplies surface data, source selection and shadow queries. The examples implement receiver-side sampling in Sec. 5 and S3.1.
 
-## Build a table of 16 panels (Sec. 5 and S3.1)
+## One footprint for 16 panels
 
-1. Work in the receiver's tangent frame. After facing and horizon checks, `possible` compares a projected half-vector disk with the normal boxes covering the footprint. Supply the bounding sphere of the entire array, including gaps. Keep the pixel if the bound is inconclusive.
-2. Call `budget(active)` with the number of surviving pixels. A nonempty queue uses 2,048 to 32,768 samples per pixel. Use a common random 2D shift with `lattice_offsets(n, pass_index, shift)` for passes 0 through 3. Multiply each returned offset by the footprint half extents and add its center. Offsets beyond three standard deviations have already been discarded.
-3. Interpolate the projected normal on each texture triangle. Reflect the view and evaluate [the optical response](area.md). Pass the directions and optical RGB weights to `panel_hits` with the original count `n`. For the square grid, the cross product of its two unit axes points toward the receiver. The function intersects the common plane, rejects gaps, quantizes the optical weights and multiplies each hit by its panel's radiance divided by `n`.
-4. `hits.table()` returns RGB sums `B` and probabilities `q` proportional to the Euclidean lengths of those sums. The empty table uses a uniform distribution and returns black. With visibility already known to be one, `B.sum(axis=0)` is the full finite integral.
+After facing and horizon tests, `possible` compares the disk of projected half-vectors with the normal boxes covering a pixel. Use the whole array's bounding sphere, including gaps. In the receiver frame the cross product of the two panel axes points toward the receiver.
 
-## Reuse the ID and test visibility
+* **Fixed visibility.** `budget(active)` allocates 2,048 to 32,768 directions per surviving pixel. `lattice_offsets` interleaves four shifted passes. Multiply offsets by the three-sigma half-widths and add the footprint center.
+* **Moving blockers.** `shadow_samples` takes [texel triangles](area.md), the footprint center and half-widths, conservative projected-normal bounds and a random 2D shift. Use the disk from `normal_disk` to obtain bounds `(xy-r, xy+r)`. The optional UV box must enclose every possible hit. On the longer projected edge's texture axis, map each sampled chord onto the interval inside the bounds. Return the original count, remapped normals and weights. The weight includes the retained box probability, the chord length ratio and the new Gaussian response divided by the original proposal density.
 
-Store the source ID and the table that generated it together. Each source draws with `rng.choice(16, p=q)`. The paper uses unit targets and incoming weights for RTXDI source selection. The set of eligible sources may depend on geometry. Selection must remain independent of their sampled IDs. The paper uses basic bias correction, history limit 20, four axial neighbors, relative depth threshold 0.1 and normal cosine threshold 0.95.
+Recompute reflection and [optical response](area.md) at each sampled normal. Multiply the optical RGB by the returned weight for blocked arrays. `panel_hits` intersects one plane, rejects gaps and divides by the original count. An empty footprint contributes zero.
 
-Apply maximal coupling **once**, after spatial reuse. Given the selected source's panel ID `j` and probabilities `source_q`, and the receiver's local `hits`:
+## Reuse and visibility
+
+Each source draws a panel from its local RGB table, with probability proportional to the Euclidean length of the panel sum. Keep the ID and table together. RTXDI picks a source independently of IDs using unit targets and incoming weights. Apply maximal coupling once after spatial reuse. Keep the source ID with probability `min(1, q[j]/source_q[j])` and draw from the positive part of `q-source_q` on rejection.
 
 ```python
 from src.restir.reuse import receive
 
 B, q = hits.table()
 winner = receive(j, source_q, q, *rng.random(2))
-open_rgb = B[winner] / q[winner]
-visible_rgb = hits.visible(winner, test, rng, visits=4, grid=4)
+rgb = hits.visible(winner, test, rng)
 ```
 
-These are two alternative estimates. Keep `(winner, q)` for future reuse. The probability of keeping ID `j` is the smaller of one and `q[j] / source_q[j]`. A rejected draw is replaced from the positive part of `q - source_q`. The resulting ID follows `q`, so its reciprocal appears only once in shading.
+Store `(winner, q)` for reuse. For an unblocked array simply sum `B` over panels. Under occlusion, `test(endpoint)` evaluates visibility at a receiver-local hit.
 
-For a single visibility test, omit `visits` and `grid`. The callback `test(endpoint)` returns a boolean for a receiver-local endpoint. Each contributing hit competes with rate equal to its RGB channel sum. For several visits, the code chooses a uniform phase inside the winning panel's probability interval, then spaces the visits evenly around the unit interval. It orders panels and cells in Morton order and tests one hit per visited cell. Repeated visits share that result. The paper also uses 16 visits with an 8 × 8 grid. Conditional on the finite table this recovers the expected visible sum. A scratch missed by all footprint samples remains missing.
+By default we use up to 768 directions and four strata. White panels follow a Hilbert curve. Colored panels follow a short tour based on color and center separation. Starting with equal widths, move the outer cuts and then the inner cut to reduce within-stratum color differences. A uniform position in the winner's probability interval supplies a shared relative offset for all strata.
+
+For **4K**, pass `adaptive=True` to both `shadow_samples` and `hits.visible`. The footprint width and retained probability select 32 to 1,024 directions. The total unoccluded RGB mass sets one to four strata. Each stratum contributes one position to each of two groups. Score complementary pairs by weighted color and spatial separation, then use the group containing the original draw.
+
+For a panel with `n` visits and total stratum width `m`, take `n` equally spaced draws in Hilbert order with a fresh random shift. A hit with RGB contribution `c` has local probability `p` proportional to its channel sum. Each visible draw contributes `m*c/(n*q[j]*p)`. Only identical direction indices share a ray. This estimator recovers the visible sum in expectation for a fixed table. The original footprint quadrature can still miss a scratch.
+
+The [shader example](../src/restir/check_reuse.hlsl) consumes the tour, unit emission colors, disk radius in panel pitches and Hilbert-ordered hits. It uses supplied hit visibility in place of a renderer's ray queries.
 
 ## Reuse the sky separately (Sec. 5 and S3.3)
 

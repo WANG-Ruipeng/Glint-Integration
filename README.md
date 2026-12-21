@@ -9,7 +9,7 @@
 
 ![A scratched model car and a brushed wrench reflecting a rectangular lamp on a workbench](doc/images/workbench.png)
 
-*A scratch narrower than a pixel can produce its brightest reflection.* We integrate direct illumination over the texture triangles covered by a pixel. The same footprint determines which parts of a lamp are visible in reflection, where to spend extra environment lookups and which light panel to sample.
+*A scratch narrower than a pixel can produce its brightest reflection.* We integrate direct illumination over the texture triangles covered by a pixel. The same footprint determines which parts of a lamp appear in reflection, where to refine the sky and where to test shadows.
 
 ## Quick start
 
@@ -22,16 +22,15 @@ python src/check.py
 
 The checks run offline on the CPU. They exercise the integrators on generated inputs and recompute selected paper results from the [included measurements](experiments/README.md). With DirectX Shader Compiler on your path, `python src/check.py --dxc dxc` also compiles the four shader examples.
 
-**Start with [one pixel](experiments/pixel.py).** Run `python experiments/pixel.py` to shade a square lamp, then split it into 16 panels over the same microgeometry. The example compares the refined boundary integral, the sum of the panel contributions and four reused draws.
+**Start with [one pixel](experiments/pixel.py).** Run `python experiments/pixel.py` to shade a square lamp, then split it into 16 panels over the same microgeometry. The example compares the boundary integral with the panel sum, then adds a strip blocker and compares four visibility strata with testing every hit.
 
 ## From the paper to the code
 
 | Paper | Method | Implementation |
 |---|---|---|
 | §3 | [Area lights](doc/area.md) | [Clip each triangle, integrate six corrected chords and refine close peaks](src/area/rectangle.py) |
-| §4.1 | [Distributed HDR](doc/ibl.md) | [Use filtered luminance variance to refine eight of 128 normal clusters](src/ibl/environment.py) |
-| §4.2 | [Solar highlights](doc/solar.md) | [Integrate 12 bilinear cells and shade the remaining sky](src/solar/integrate.py) |
-| §5 | [ReSTIR](doc/restir.md) | [Sample a panel by RGB magnitude, transport its ID and test a local endpoint](src/restir/reuse.py) |
+| §4 | [HDR environments](doc/ibl.md) | [Blend direct samples with an RGB-guided atlas](src/ibl/environment.py) and [integrate compact solar cores](doc/solar.md) |
+| §5 | [ReSTIR](doc/restir.md) | [Reuse panel IDs by maximal coupling and stratify the receiver's visibility tests](src/restir/reuse.py) |
 
 ## Results
 
@@ -43,16 +42,18 @@ The checks run offline on the CPU. They exercise the integrators on generated in
   <sub>Scene &nbsp; · &nbsp; UV reference &nbsp; · &nbsp; Ours &nbsp; · &nbsp; Absolute display error ×32</sub>
 </p>
 
-**Fig. 12.** The brightest patch and a textured reflection on the frame with the largest spatial error. Across 32 frames under Kloofendal, the method recovers **94.71%** of reference peaks and **99.10%** of strong peaks.
+**Fig. 13.** The brightest patch and a textured reflection on the frame with the largest spatial error. Across 32 frames under Kloofendal, the method recovers **95.61%** of reference peaks and **99.39%** of strong peaks.
 
 ### Panel sampling
 
 <p align="center">
   <img src="doc/images/kettle.png" width="900" alt="A kettle and three crops of the reflection below the spout, comparing RTXDI Point, panel integration and the reference">
   <br>
-  <sub>Scene &nbsp; · &nbsp; RTXDI Point &nbsp; · &nbsp; Ours &nbsp; · &nbsp; Reference</sub>
+  <sub>Scene &nbsp; · &nbsp; RTXDI Point &nbsp; · &nbsp; Panel &nbsp; · &nbsp; Reference</sub>
 </p>
 
-**Fig. 13.** A single point often misses the scratch reflecting the lamp. On the first pass, median lamp RGB error over the entire metal mask falls from **149.06% to 0.912%**. Direct lighting takes **5.555 ms and 0.422 ms**, respectively, including support screening.
+**Fig. 14, top.** With visibility fixed, a single point often misses the scratch reflecting the lamp. On the first pass, median lamp RGB error over the entire metal mask falls from **149.06% to 0.912%**. Direct lighting takes **5.555 ms and 0.422 ms**, respectively, including support screening.
+
+**Fig. 15(b).** With moving blockers at 4K, adaptive sampling uses one to four strata. Across 23 settings with matched scheduling, mean direct-light time falls from **36.11 to 21.69 ms** and relative RGB error from **15.71% to 13.21%**.
 
 The pictures and timings come from the paper's D3D12 renderer on an RTX 5080. This package contains numerical references, HLSL examples and small measurement records. It omits the production renderer, RTXDI runtime and full scenes. [Scope, data and credits](experiments/README.md).

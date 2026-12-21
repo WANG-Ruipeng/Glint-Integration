@@ -54,6 +54,10 @@ def main():
     repaired = list(texel_faces(np.zeros((2, 2, 2)), 1, 1))
     for _, face in repaired:
         assert abs(np.linalg.det(face[1:]-face[0])) > 9.99e-7
+    # In FP32 this face crosses the regularization threshold if measured from a instead of c.
+    near = np.array([[[0, 0], [.1, .1]], [[.11, .11001], [0, .1]]], dtype=np.float32)
+    _, lower = next(texel_faces(near, 0, 0))
+    np.testing.assert_allclose(lower.mean(axis=0), near[0, 1], atol=1e-8)
     image = [[.05, 0., .3, 0., .1], [0., 0., 0., 0., .1001]]
     np.testing.assert_array_equal(peak_mask(image), [[1, 0, 0, 0, 1], [0, 0, 0, 0, 1]])
     assert peak_mask(image, peak_height=True)[0, 2]

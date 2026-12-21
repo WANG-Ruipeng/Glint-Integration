@@ -29,19 +29,17 @@ void GlintCubeBasis(float3 dir, out float3 u, out float3 v, out float3 forward)
     }
 }
 
-static const float3 GlintLuma = float3(.2126,.7152,.0722);
-
-float4 GlintVarianceLookup(TextureCube<float4> env, SamplerState bilinear,
-                           float3 direction, float variance, uint mipCount, out float dy)
+float3 GlintVarianceLookup(TextureCube<float4> env, SamplerState bilinear,
+                           float3 direction, float variance, uint mipCount)
 {
+    if (variance<=0) return env.SampleLevel(bilinear,direction,0).rgb;
     float maxWidth = exp2(float(mipCount-1));
     float widthSq = min(maxWidth*maxWidth, 1.0 + 12.0*max(variance, 0.0));
     float lod = floor(0.5*log2(widthSq));
     float blend = saturate((widthSq*exp2(-2.0*lod) - 1.0)/3.0);
     float4 a = env.SampleLevel(bilinear, direction, lod);
     float4 b = env.SampleLevel(bilinear, direction, min(lod+1.0, float(mipCount-1)));
-    dy = dot(b.rgb-a.rgb, GlintLuma);
-    return lerp(a,b,blend);
+    return lerp(a.rgb,b.rgb,blend);
 }
 
 // view points toward the viewer in the local tangent frame and must be normalized.
@@ -60,9 +58,8 @@ float3 GlintRadiance(TextureCube<float4> env, SamplerState bilinear, uint faceSi
         return 0;
 
     float3 direction = GlintToEnvironment(frame, light);
-    float dm, dp;
     if (child)
-        return GlintVarianceLookup(env,bilinear,direction,dot(metric,covariance),mipCount,dm).rgb;
+        return GlintVarianceLookup(env,bilinear,direction,dot(metric,covariance),mipCount);
     float3 du = float3(1,0,-q.x/halfVector.z);
     float3 dv = float3(0,1,-q.y/halfVector.z);
     float3 drx = GlintToEnvironment(frame, 2.0*(dot(view,du)*halfVector + vh*du));
@@ -88,11 +85,11 @@ float3 GlintRadiance(TextureCube<float4> env, SamplerState bilinear, uint faceSi
     major = gap > 0.0 ? normalize(major) : float2(1,0);
     float3 delta = (major.x*u + major.y*v)*(sqrt(gap)*den/scale);
     float minor = max(0.0, 0.5*(xx+yy-gap));
-    float4 a = GlintVarianceLookup(env,bilinear,center-delta,minor,mipCount,dm);
-    float4 b = GlintVarianceLookup(env,bilinear,center+delta,minor,mipCount,dp);
-    float4 avg = 0.5*(a+b);
-    float y = dot(avg.rgb,GlintLuma);
-    contrast = max(0.0, avg.a-y*y)*(dm*dm+dp*dp);
-    return avg.rgb;
+    float3 a = GlintVarianceLookup(env,bilinear,center-delta,minor,mipCount);
+    float3 b = GlintVarianceLookup(env,bilinear,center+delta,minor,mipCount);
+    float3 mid = GlintVarianceLookup(env,bilinear,center,.5*(xx+yy),mipCount);
+    float3 avg = .5*(a+b);
+    contrast = dot(a-b,a-b)+4*dot(mid-avg,mid-avg);
+    return avg;
 }
 #endif

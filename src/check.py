@@ -18,7 +18,7 @@ CHECKS = [
 ]
 SHADERS = [
     "area/example.hlsl", "checks/lookup.hlsl", "restir/check_reuse.hlsl",
-    "ibl/igfq.hlsl",
+    "ibl/mixed.hlsl",
 ]
 
 

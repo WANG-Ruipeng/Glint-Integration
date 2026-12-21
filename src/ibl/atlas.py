@@ -1,4 +1,4 @@
-"""Bake and query a floating-point, periodic, light-independent material atlas."""
+"""Mixed footprint quadrature. Build and query a periodic material atlas (S2.1)."""
 import argparse
 from math import erf, sqrt
 from pathlib import Path
@@ -7,12 +7,11 @@ import numpy as np
 
 if not __package__:
     import sys
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
 from src.area.rectangle import projected_faces
+from src.ibl.pack import decode, encode, layers, nearest, pack_normals, project
 
 
-HALF_WIDTHS = (0.5, 8, 16, 32, 64, 128, 256)
-SPACINGS = (2, 4, 4, 8, 8, 16, 32)
 RETAINED = erf(3 / sqrt(2)) ** 2
 TRIANGLE_SAMPLES = ((1/6, 1/6), (2/3, 1/6), (1/6, 2/3), (1/3, 1/3))
 
@@ -24,55 +23,24 @@ def face_samples(normals, y, x):
             yield a + u*(b.astype(float)-a) + v*(c.astype(float)-a)
 
 
-def cluster_ids(points):
-    """Assign occupied bins to the fixed projected-normal prototypes (S2.1)."""
-    xy = points.astype(np.float32)
-    warped = np.sign(xy)*np.sqrt(np.minimum(1, abs(xy)/.32))
-    i, j = ((warped+1)*256).astype(int).clip(0, 511).T
-    bins, inverse = np.unique(j*512+i, return_inverse=True)
-    uv = (np.column_stack((bins % 512, bins // 512)).astype('f')+.5)/256-1
-    centers = np.sign(uv)*.32*uv**2
-    nodes = np.loadtxt(Path(__file__).with_name('prototypes.csv'), delimiter=',', dtype='f')
-    labels = np.empty(len(bins), int)
-    for start in range(0, len(bins), 4096):
-        block = centers[start:start+4096]
-        labels[start:start+len(block)] = ((block[:, None]-nodes)**2).sum(2).argmin(1)
+def cluster_ids(points,wu):
+    q = .32 if wu else 1.
+    warped = np.sign(points)*np.sqrt(np.minimum(1,abs(points)/q))
+    i,j = ((warped+1)*256).astype(int).clip(0,511).T
+    bins,inverse,counts = np.unique(j*512+i,return_inverse=True,return_counts=True)
+    if wu:
+        uv = (np.column_stack((bins%512,bins//512))+.5)/256-1
+        prototypes = np.loadtxt(Path(__file__).with_name('prototypes.csv'),delimiter=',')
+        return nearest(np.sign(uv)*q*uv**2,prototypes)[inverse]
+    # Count-weighted k-means on occupied bin means.
+    x = np.stack([np.bincount(inverse,a) for a in points.T],axis=1)/counts[:,None]
+    centers = x[np.linspace(0,len(x)-1,min(len(x),128)).astype(int)]
+    for _ in range(16):
+        labels = nearest(x,centers)
+        total = np.bincount(labels,counts,minlength=len(centers))
+        sums = np.stack([np.bincount(labels,a*counts,minlength=len(centers)) for a in x.T],axis=1)
+        np.divide(sums,total[:,None],out=centers,where=total[:,None]>0)
     return labels[inverse]
-
-
-def axis_filter(n, widths, pitches):
-    """Least-squares fit of integrated Gaussians in the linear position/width basis."""
-    sites = [np.arange(p/2, n, p) for p in pitches]
-    source = np.arange(1, n, 2)
-    if len(widths) == 1:
-        return [np.eye(n//2)*sqrt(RETAINED)]
-    # Evaluate the periodic position inner products via cross-correlation.
-    x = ((np.arange(4*n)/4+n/2) % n)-n/2
-    hats = [np.fft.rfft(np.maximum(0, 1-abs(x)/p)) for p in pitches]
-    def corr(a, b, u, v):
-        offset = np.rint(4*(u[:, None]-v)).astype(int) % len(x)
-        return np.fft.irfft(a*b.conj(), n=len(x))[offset]
-    gram = np.zeros((len(widths), len(widths)))
-    rhs = np.zeros((len(widths), len(x)))
-    z, weights = np.polynomial.legendre.leggauss(12)
-    integral = np.vectorize(erf, otypes=[float])
-    for i, (lo, hi) in enumerate(zip(widths, widths[1:])):
-        for t, w in zip((1+z)/2, weights/2):
-            s = lo*(hi/lo)**t
-            f = np.zeros(len(widths))
-            f[i:i+2] = (hi-s, s-lo)
-            f /= hi-lo
-            # A two-texel source cell at distance x from the query.
-            def cdf(a):
-                return .5*integral(3/sqrt(2)*np.clip(a/s, -1, 1))
-            kernel = cdf(x+1)-cdf(x-1)
-            gram += w*np.log(hi/lo)*np.outer(f, f)
-            rhs += w*np.log(hi/lo)*np.outer(f, kernel)
-    G = np.block([[gram[i,j]*corr(hats[i], hats[j], u, v)
-                   for j,v in enumerate(sites)] for i,u in enumerate(sites)])
-    H = np.vstack([corr(h, np.fft.rfft(row), u, source)
-                   for h,row,u in zip(hats,rhs,sites)])
-    return np.split(np.linalg.solve(G, H), np.cumsum(list(map(len, sites)))[:-1])
 
 
 def split_children(points):
@@ -97,123 +65,140 @@ def split_children(points):
     return rows
 
 
-def tilt_parameters(children):
-    """Store inv(F), R squared and D in seven scalars (S2.1)."""
-    f, d, cov = children[:,0], children[:,1:3], children[:,3:]
-    D = d.T @ (f[:,None]*d)
-    F = D + (f @ cov)[[0,1,1,2]].reshape(2,2)
-    # Ignore unresolved axes on flat or rank-deficient synthetic materials.
-    values, axes = np.linalg.eigh(F)
-    reciprocal = np.divide(1., values, out=np.zeros(2), where=values>1e-16)
-    inv = (axes*reciprocal) @ axes.T
-    radius2 = ((d @ inv)*d).sum(1).max()
-    return np.r_[inv[0],inv[1,1],radius2,D[0],D[1,1]]
+def partitions(i=0,groups=()):
+    """The 266 unordered partitions of eight subclusters into six groups."""
+    if len(groups)>6 or len(groups)+8-i<6:
+        return
+    if i==8:
+        yield groups
+        return
+    for j,g in enumerate(groups):
+        yield from partitions(i+1,groups[:j]+(g|(1<<i),)+groups[j+1:])
+    yield from partitions(i+1,groups+(1<<i,))
 
 
-def bake(normals, outdoor=False):
-    """Input H×W×2 stores tangent-space unit-normal XY at periodic UV vertices."""
-    normals = np.asarray(normals)
-    if normals.ndim != 3 or normals.shape[-1] != 2:
-        raise ValueError("expected H x W x 2 projected normals")
-    h, w = normals.shape[:2]
-    if min(h, w) < 2 or h & (h-1) or w & (w-1):
-        raise ValueError("texture dimensions must be powers of two >= 2")
-    if not np.issubdtype(normals.dtype, np.floating) or not np.isfinite(normals).all():
-        raise ValueError("expected finite floating-point projected normals")
-    if np.any(np.sum(normals.astype(float)**2, axis=-1) >= 1):
-        raise ValueError("normal XY must lie inside the unit disk")
-    y, x = np.indices((h,w))
-    points = np.stack(list(face_samples(normals, y, x)), axis=2).reshape(-1, 2).astype(float)
-    labels = cluster_ids(points)
-    counts = np.bincount(labels, minlength=128)
-    means = np.zeros((128, 2))
-    cov = np.zeros((128, 2, 2))
-    children = np.zeros((128, 8, 6))
-    order = np.argsort(labels, kind="stable")
-    for k, idx in enumerate(np.split(order, np.cumsum(counts)[:-1])):
-        if len(idx):
-            means[k] = points[idx].mean(0)
-            d = points[idx]-means[k]
-            cov[k] = d.T @ d/len(d)
-            children[k] = split_children(d)
-    # Four texels, eight subfaces each. Accumulate mass and mass-weighted offsets.
-    base = np.zeros((h//2, w//2, 128, 3), dtype=np.float32)
-    cells = ((y//2)*(w//2)+x//2).repeat(8)
-    sites = cells*128+labels
-    for j, values in enumerate((None, *(points-means[labels]).T)):
-        base[..., j] = np.bincount(sites, weights=values, minlength=base[...,j].size).reshape(base.shape[:3])/32
-
-    selection = slice(1,-1) if outdoor else slice(None)
-    widths = np.array([s for s in HALF_WIDTHS[selection] if s <= min(h,w)/2])
-    pitches = SPACINGS[selection][:len(widths)]
-    if outdoor and len(widths) < 2:
-        raise ValueError("the outdoor atlas requires at least 32 texels along each axis")
-    fx = axis_filter(w, widths, pitches)
-    fy = fx if h == w else axis_filter(h, widths, pitches)
-    result = dict(size_xy=np.array([w,h]), supports=widths, centers=means, children=children,
-                  tilt=np.array([tilt_parameters(c) for c in children]))
-    # Estimate centroid variation at the fitted nodes, giving each width pair one vote.
-    bound = np.zeros((128,2))
-    np.maximum.at(bound, labels, abs(points-means[labels]))
-    between = np.zeros_like(cov)
-    for ix, ax in enumerate(fx):
-        horizontal = base.transpose(2,3,0,1) @ ax.T
-        for iy, ay in enumerate(fy):
-            layer = (ay @ horizontal).transpose(2,3,0,1)
-            layer[layer[...,0] < 1e-12] = 0
-            # Project any overshoot from the signed fit into the observed cluster range.
-            mass = layer[..., :1]
-            layer[...,1:] = np.clip(layer[...,1:], -mass*bound, mass*bound)
-            result[f"layer_{iy}_{ix}"] = layer.astype(np.float32)
-            m = mass.reshape(-1,128)
-            d = layer[...,1:].reshape(-1,128,2)/np.sqrt(np.maximum(m[...,None], 1e-30))
-            between += np.einsum('nki,nkj->kij', d,d)/np.maximum(m.sum(0)[:,None,None],1e-30)
-    eig, axes = np.linalg.eigh(cov-between/len(widths)**2)
-    residual = (axes*np.maximum(0,eig[:,None,:])) @ axes.swapaxes(1,2)
-    result["covariance"] = residual[:, (0,0,1), (0,1,1)]
-    return result
+PARTITIONS = np.array(list(partitions()))
+SUBSETS = (np.arange(256)[:,None] >> np.arange(8)) & 1
 
 
-def triangle(coords):
-    """Three scale-grid vertices with alternating diagonals."""
-    x,y = np.floor(coords).astype(int)
-    a,b = np.subtract(coords, (x,y))
-    c = min(a,b) if (x+y)%2 else max(0,a+b-1)
-    for i,j,w in ((x,y,1-a-b+c), (x+1,y,a-c), (x,y+1,b-c), (x+1,y+1,c)):
-        if w > 1e-15:
-            yield i,j,w
+def square(d):
+    return d[:,[0,0,1]]*d[:,[0,1,1]]
 
 
-def footprint(atlas, uv_texels, half_widths):
-    """Return each parent's mass and local projected-normal centroid."""
-    uv = np.asarray(uv_texels, dtype=float)
-    widths = np.asarray(half_widths, dtype=float)
-    if (uv.shape != (2,) or widths.shape != (2,) or not np.isfinite(uv).all()
-            or not np.isfinite(widths).all() or np.any(widths <= 0)):
-        raise ValueError("expected finite UV and positive footprint half-widths")
-    supports = atlas["supports"]
-    coords = np.interp(widths, supports, np.arange(len(supports)))
-    u, v = uv / atlas["size_xy"]
-    record = np.zeros((len(atlas["centers"]), 3))
-    for ix, iy, weight in triangle(coords):
-        layer = atlas[f"layer_{iy}_{ix}"]
-        h, w = layer.shape[:2]
-        x, y = u*w-.5, v*h-.5
-        i, j = int(np.floor(x)), int(np.floor(y))
-        for dy, b in enumerate((1-(y-j), y-j)):
-            for dx, a in enumerate((1-(x-i), x-i)):
-                record += weight*a*b*layer[(j+dy)%h, (i+dx)%w]
-    mass = record[:, 0]
-    centers = atlas["centers"] + np.divide(record[:, 1:], mass[:, None],
-                                            out=np.zeros_like(record[:, 1:]), where=mass[:, None]>0)
-    return mass*RETAINED/mass.sum(), centers
+def merge(children):
+    """Choose the least-scatter partition and transport its first two moments."""
+    p,d,c = children[:,0], children[:,1:3], children[:,3:]
+    weights = SUBSETS*p
+    mass = weights.sum(1)
+    weights /= np.maximum(mass[:,None],1e-30)
+    mean = weights @ d
+    scatter = weights @ square(d)-square(mean)
+    cost = mass*(scatter[:,0]+scatter[:,2])
+    keep = PARTITIONS[cost[PARTITIONS].sum(1).argmin()]
+    nodes = np.column_stack((mass,mean,weights @ c+scatter))[keep]
+    # F and the tilt radius come from all eight children. D uses the six merged ones.
+    F = (p @ (c+square(d)))[[0,1,1,2]].reshape(2,2)
+    inv = np.linalg.pinv(F,rcond=1e-8,hermitian=True)
+    radius2 = ((d @ inv)*d).sum(1)[p>0].max()
+    D = nodes[:,0] @ square(nodes[:,1:3])
+    return nodes,np.r_[inv[0],inv[1,1],radius2,D]
 
 
-if __name__ == "__main__":
+def bake(normals,*,wu=False,grid=512):
+    """Input H x W x 2 projected normals. The paper uses a 512 x 512 base grid."""
+    normals = np.asarray(normals,dtype=np.float32)
+    if normals.ndim!=3 or normals.shape[-1]!=2 or not np.isfinite(normals).all():
+        raise ValueError("expected finite H x W x 2 projected normals")
+    h,w = normals.shape[:2]
+    if min(h,w)<2 or h&(h-1) or w&(w-1) or grid<64 or grid&(grid-1):
+        raise ValueError("expected power-of-two dimensions and grid >= 64")
+    scale = .32 if wu else 1.
+    if np.any((normals**2).sum(2)>=1) or abs(normals).max()>scale:
+        raise ValueError("normal XY outside the disk or material encoding range")
+    y,x = np.indices((h,w))
+    points = np.stack(list(face_samples(normals,y,x)),axis=2).reshape(-1,2)
+    labels = cluster_ids(points,wu)
+    counts = np.bincount(labels,minlength=128)
+    order = np.argsort(labels,kind='stable')
+    # A short input axis repeats its texels across the corresponding grid cells.
+    ny,nx = min(grid,h),min(grid,w)
+    cells = ((y*ny//h)*nx+x*nx//w).repeat(8)
+    centers = np.zeros((128,2))
+    covariance = np.zeros((128,4),dtype='<f4')
+    tilt = np.zeros((128,8),dtype='<f4')
+    children = np.zeros((6,128,8),dtype='<f4')
+
+    def fields():
+        for k,idx in enumerate(np.split(order,np.cumsum(counts[:-1]))):
+            if len(idx)==0:
+                continue
+            centers[k] = points[idx].mean(0)
+            d = points[idx]-centers[k]
+            children[:,k,:6],tilt[k,:7] = merge(split_children(d))
+            # Subtract each tile's conditional mean before pooling residuals.
+            for size in (16,32,64,128):
+                t = 1024//size
+                tile = (y.ravel()[idx//8]*t//h)*t+x.ravel()[idx//8]*t//w
+                count = np.bincount(tile)
+                sums = np.stack([np.bincount(tile,a) for a in d.T],axis=1)
+                residual = d-sums[tile]/count[tile,None]
+                covariance[k,:3] += square(residual).mean(0)/4
+            f = np.array([np.bincount(cells[idx],a,minlength=ny*nx) for a in (None,*d.T)])
+            field = f.reshape(3,ny,nx).astype('f')*(ny*nx/len(points))
+            yield k,field.repeat(grid//ny,1).repeat(grid//nx,2)
+
+    header,raw = project(fields(),centers,grid)
+    book,codes = encode(raw,grid)
+    blend = .660 if wu else min(1.,64*np.sqrt(covariance[:,0]+covariance[:,2]).mean())
+    return dict(grid=grid,header=header,book=book,codes=codes,covariance=covariance,
+                children=children,tilt=tilt,blend=blend,scale=scale,normals=pack_normals(normals,scale))
+
+
+# Unit-sum projection on four translated Gaussians of standard deviation 0.7.
+NODES = np.arange(4)-1.5
+INVERSE = np.linalg.inv(np.exp(-.25*((NODES[:,None]-NODES)/.7)**2))
+
+
+def stencil(grid,uv,widths):
+    # The standard pitch is 2 in 1/1024 units. Smaller test grids scale accordingly.
+    unit = 1024/grid
+    ell = np.log2(np.maximum(1,np.asarray(widths)/(2.05*unit)))
+    i,j = np.minimum(4,ell.astype(int))
+    if i+j<3:
+        i = int(np.clip(np.floor((4+ell[0]-ell[1])/2),0,3))
+        j = 3-i
+    _,_,start,h,w = next(x for x in layers(grid) if x[:2]==(i,j))
+    size = np.array([w,h])
+    pos = np.asarray(uv)*size/1024-.5
+    first = np.floor(pos).astype(int)-1
+    sites = (first[:,None]+np.arange(4))%size[:,None]
+    sigma2 = (np.asarray(widths)*size/(3*1024))**2+.49
+    distance = pos[:,None]-first[:,None]-np.arange(4)
+    rhs = .7*np.sqrt(2/sigma2[:,None])*np.exp(-.5*distance**2/sigma2[:,None])
+    weights = rhs @ INVERSE
+    v = INVERSE.sum(1)
+    weights += (1-weights.sum(1,keepdims=True))*v/v.sum()
+    indices = start+sites[1,:,None]*w+sites[0]
+    return indices.ravel(),np.outer(weights[1],weights[0]).ravel()
+
+
+def footprint(atlas,uv,widths):
+    """Decode first moments, interpolate, then divide by the positive mass."""
+    indices,weights = stencil(int(atlas["grid"]),uv,widths)
+    raw = atlas["codes"][indices].view('u1').reshape(16,32,4).transpose(0,2,1)
+    records = decode(atlas["book"])[raw.reshape(16,128)]
+    result = np.einsum('n,nki->ki',weights,records)
+    header = atlas["header"]
+    mass = np.maximum(0,result[:,0])*header[:,0]
+    offset = result[:,1:]/np.maximum(result[:,:1],1e-20)
+    centers = header[:,3:]+np.clip(offset,-1,1)*header[:,1:3]
+    return RETAINED*mass/max(mass.sum(),1e-10),centers
+
+
+if __name__=="__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("normals", help="periodic H x W x 2 projected normals (.npy)")
-    parser.add_argument("output", help="destination atlas (.npz)")
-    parser.add_argument("--outdoor", action="store_true", help="use sky widths 8 through 128")
+    parser.add_argument("normals",help="periodic H x W x 2 projected normals (.npy)")
+    parser.add_argument("output",help="packed atlas with normal map (.npz)")
+    parser.add_argument("--wu",action="store_true",help="use the paper's fixed Wu prototypes")
     args = parser.parse_args()
-    normals = np.load(args.normals, allow_pickle=False)
-    np.savez(args.output, **bake(normals, args.outdoor))
+    np.savez(args.output,**bake(np.load(args.normals,allow_pickle=False),wu=args.wu))

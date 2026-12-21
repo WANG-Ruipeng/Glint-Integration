@@ -1,13 +1,15 @@
 """Small deterministic checks for the two receiver estimators in Sec. 5."""
 
 import sys
+from math import erf, sqrt
 from pathlib import Path
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from area.rectangle import conductor_response
-from restir.reuse import (MASS, budget, lattice_offsets, panel_hits, possible, receive,
+from restir.reuse import (MASS, _boundaries, _layout, _visits, budget, lattice_offsets,
+                          panel_hits, possible, receive, shadow_budget, shadow_samples,
                           sky_offsets, sky_sample, sky_uv, sky_with_sun)
 
 
@@ -56,29 +58,72 @@ def check_coupling():
     np.testing.assert_allclose(joint.diagonal(), np.minimum(p, q))
 
 
+def check_restriction():
+    assert [shadow_budget(1., r, True) for r in (2, 7, 12)] == [512, 768, 1024]
+    assert [shadow_budget(m, 7) for m in (0, .01, .125, .25, .75)] == [0, 32, 128, 192, 768]
+    # Two triangles, linear projected normals, and a visible strip |z_x| <= 1.5.
+    uv = np.array([[0, 0], [1, 0], [0, 1]])
+    faces = [(c, (c-.5)*[.5, .25]) for c in (uv, 1-uv)]
+    expected = erf(1.5/sqrt(2)) * erf(3/sqrt(2))
+    for box in (None, [[.25, 0], [.75, 1]]):
+        total = 0.
+        for k in range(4):
+            n, p, weights = shadow_samples(faces, [.5]*2, [.5]*2, [[-.125,-1], [.125,1]],
+                                            [.317,.712], box=box, pass_index=k)
+            assert np.max(np.abs(p[:, 0])) <= .125
+            total += weights.sum()/n
+        np.testing.assert_allclose(total/4, expected, atol=.002)
+
+
+def check_strata():
+    # Exact integration over all phase intervals, including unequal widths.
+    rgb = np.eye(3)[np.arange(16)%3]
+    order, contrast, distance = _layout(tuple(rgb.flat), 2.75)
+    q = np.array([2, 0, 3, 5, 1, 2, 1, 1, 2, 2, 3, 0, 1, 3, 1, 5])/32
+    edges = np.r_[0, np.cumsum(q[order])]
+    for k, halves in [(4, 1), (1, 2), (2, 2), (3, 2), (4, 2)]:
+        cuts = _boundaries(edges, contrast, k)
+        # Pull every panel boundary back to the phase within its half-stratum.
+        widths = np.repeat(np.diff(cuts)/halves, halves)
+        starts = np.cumsum(widths)-widths
+        phases = np.unique(np.clip((edges[:, None]-starts)/widths, 0, 1))
+        expected = np.zeros(16)
+        for left, right in zip(phases, phases[1:]):
+            if right-left < 1e-12:
+                continue
+            for a, w in zip(starts, widths):
+                u = a + w*(left+right)/2
+                ids, mass = _visits(order, edges, cuts, u, distance if halves == 2 else None)
+                winner = order[np.searchsorted(edges, u, side="right")-1]
+                assert winner in ids and np.all(q[ids] > 0)
+                np.add.at(expected, ids, mass*(right-left)*w)
+        np.testing.assert_allclose(expected, q, atol=1e-12)
+
+
 def check_visibility():
-    # Two red endpoints of unequal weight and a green endpoint. Only the
-    # smaller red one and the green one see their lights.
-    rays = [[.25, 1.5, 4], [.75, 1.5, 4], [-1.5, .5, 4]]
-    optical = [[1, 0, 0], [3, 0, 0], [0, 4, 0]]
+    # Two distinct red hits in one cell have opposite visibility. A green
+    # hit on another panel is visited twice but needs only one ray.
+    rays = [[.25, 1.5, 4], [.27, 1.5, 4], [-1.5, .5, 4]]
+    optical = [[2, 0, 0], [2, 0, 0], [0, 4, 0]]
     hits = panel_hits(3, rays, optical, [0, 0, 4], [[1, 0, 0], [0, -1, 0]], .5, 1., [3]*3)
-    bins, q = hits.table()
-    np.testing.assert_array_equal(hits.panel, [2, 2, 4])
-    np.testing.assert_array_equal(q[[2, 4]], [.5, .5])
     rng = np.random.default_rng(17)
     for winner in (2, 4):
         calls = []
 
         def visible(point):
             calls.append(point[0])
-            return point[0] < .5
+            return point[0] < .26
 
-        # Eight strata exactly cover these cell intervals. Repeated visits
-        # to a cell require only one test, irrespective of the starting panel.
-        rgb = hits.visible(winner, visible, rng, visits=8, grid=4)
-        np.testing.assert_allclose(rgb, [1, 4, 0])
+        rgb = hits.visible(winner, visible, rng)
+        np.testing.assert_allclose(rgb, [2, 4, 0])
         assert len(calls) == 3
-        np.testing.assert_allclose(hits.visible(winner, lambda _: True, rng), bins[winner]/q[winner])
+
+    # At low radiance the paired rule falls back to the retained winner alone.
+    hits.rgb *= .01
+    bins, q = hits.table()
+    for j in (2, 4):
+        rgb = hits.visible(j, lambda _: True, rng, adaptive=True)
+        np.testing.assert_allclose(rgb, bins[j]/q[j])
 
 
 def check_sky():
@@ -114,6 +159,8 @@ def check_sky():
 if __name__ == "__main__":
     check_footprint()
     check_coupling()
+    check_restriction()
+    check_strata()
     check_visibility()
     check_sky()
     print("Passed lattice, panel transport, stratified visibility and sky reuse checks.")

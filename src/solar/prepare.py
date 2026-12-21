@@ -1,4 +1,4 @@
-"""Split a linear panorama at six vertices and export its 12 bilinear cells."""
+"""Split a linear latitude-longitude panorama into sky and compact solar windows."""
 import argparse
 from pathlib import Path
 
@@ -6,64 +6,74 @@ import numpy as np
 
 
 def build_solar_cells(rgb, *, interpolate=False):
-    """Sec. 4.2 maximizes integrated squared luminance. Sec. 5 interpolates sky."""
+    """Secs. 4.2 and S2.2. Each 3 x 2 block of vertices spans 4 x 3 cells."""
     rgb = np.asarray(rgb, dtype=np.float32)
-    if rgb.ndim != 3 or rgb.shape[-1] != 3 or rgb.shape[0] < 4 or rgb.shape[1] < 5:
+    if rgb.ndim != 3 or rgb.shape[-1] != 3 or min(rgb.shape[:2]) < 4 or rgb.shape[1] < 5:
         raise ValueError("Expected linear lat-long RGB with a 5 x 4 or larger grid")
     if not np.isfinite(rgb).all() or np.any(rgb < 0):
         raise ValueError("Expected finite nonnegative radiance")
-    height = rgb.shape[0]
-    y = rgb @ np.array([.2126, .7152, .0722])
-    omega = -np.diff(np.cos(np.linspace(0, np.pi, height+1)))
-    energy = (y*y) * omega[:, None]
-    # Leave a border of one vertex on each side for bilinear interpolation.
-    windows = np.lib.stride_tricks.sliding_window_view(energy[1:-1, 1:-1], (2, 3))
-    scores = windows.sum(axis=(-1, -2))
-    top, left = np.unravel_index(scores.argmax(), scores.shape)
-    tile = np.s_[top:top+4, left:left+5]
-    background = rgb.copy()
-    patch = background[tile]
-    if interpolate:
-        for j in (1, 2):
-            sky = (1-j/3)*patch[0, 1:4] + (j/3)*patch[3, 1:4]
-            patch[j, 1:4] = np.minimum(patch[j, 1:4], sky)
-    else:
-        patch[1:3, 1:4] = 0
-    core = rgb[tile] - patch
-    j, i = np.indices((3, 4)).reshape(2, -1)
-    xy = np.column_stack((left+i, top+j)).astype(np.int32)
-    corners = np.stack((core[j, i], core[j, i+1], core[j+1, i], core[j+1, i+1]), axis=1)
-    return dict(background=background, cell_xy=xy, corner_rgb=corners)
+    h, w = rgb.shape[:2]
+    omega = -np.diff(np.cos(np.linspace(0, np.pi, h+1)))[:, None]
+    v = rgb.astype(float)
+    power = (v*v).sum(axis=2)*omega
+    mass = v.sum(axis=2)*omega
+    total_power, total_mass = power.sum(), mass.sum()
+    sky = rgb.copy()
+    origins, vertices = [], []
+    dominant = False
+    for k in range(1 if interpolate else 3):
+        # Skip both pole rows. Each candidate starts at column x, including the seam.
+        rows = power[1:-2] + power[2:-1]
+        scores = rows + np.roll(rows, -1, 1) + np.roll(rows, -2, 1)
+        row, x = np.unravel_index(scores.argmax(), scores.shape)
+        y = row + 1
+        cols = (x + np.arange(3)) % w
+        tile = np.ix_([y, y+1], cols)
+        score = scores[row, x]
+        if score <= 0 or (k == 2 and dominant):
+            break
+        if not interpolate and score < .015*total_power and (dominant or mass[tile].sum() < .005*total_mass):
+            break
+        dominant = k == 0 and score >= .9*total_power
+        original = sky[tile]
+        if interpolate:  # Sec. 5 holds the interpolated sky fixed for the solar comparison.
+            t = np.array([1/3, 2/3], np.float32)[:, None, None]
+            sky[tile] = np.minimum(original, (1-t)*rgb[y-1, cols] + t*rgb[y+2, cols])
+        else:
+            sky[tile] = 0
+        origins.append((x, y))
+        vertices.append(original - sky[tile])
+        power[tile] = mass[tile] = 0
+    return dict(background=sky, origins=np.array(origins, np.int32).reshape(-1, 2),
+                vertices=np.array(vertices, np.float32).reshape(-1, 2, 3, 3))
 
 
 def self_check():
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from src.solar.integrate import check_integrals, solar_chart
+    from src.solar.integrate import check_integrals
 
-    # The equatorial spot outweighs the brighter polar one in solid angle.
-    image = np.ones((20, 40, 3), dtype=np.float32)
-    image[1:3, 20:23] = 420
-    image[9:11, 10:13] = [250, 400, 800]
-    for interpolate in (False, True):
-        data = build_solar_cells(image, interpolate=interpolate)
-        np.testing.assert_array_equal(data["cell_xy"][0], (9, 8))
-        mid, basis = solar_chart(data, (0, 0, 1))
-        assert np.linalg.norm(mid) < 1 and abs(np.linalg.det(basis)) > 1e-8
-        sky = data["background"]
-        np.testing.assert_array_equal(sky[9:11, 10:13], float(interpolate))
-        assert data["corner_rgb"].shape == (12, 4, 3)
-        for (x, y), corners in zip(data["cell_xy"], data["corner_rgb"]):
-            np.testing.assert_array_equal(sky[y:y+2, x:x+2] + corners.reshape(2, 2, 3),
-                                          image[y:y+2, x:x+2])
-    image[9, 10] = [0, 2, .5]
-    np.testing.assert_array_equal(build_solar_cells(image, interpolate=True)["background"][9, 10],
-                                  [0, 1, .5])
+    # Equal solid angles. Squared RGB selects the blue source before the green one.
+    image = np.ones((20, 40, 3), np.float32)
+    image[9:11, [39, 0, 1]] = [0, 0, 300]
+    image[9:11, 10:13] = [0, 200, 0]
+    image[1:3, 20:23] = 100
+    data = build_solar_cells(image)
+    np.testing.assert_array_equal(data["origins"], [[39, 9], [10, 9], [20, 1]])
+    restored = data["background"].copy()
+    for (x, y), block in zip(data["origins"], data["vertices"]):
+        restored[y:y+2, (x+np.arange(3)) % 40] += block
+    np.testing.assert_array_equal(restored, image)
+    image[9:11, 10:13] *= 100
+    assert len(build_solar_cells(image)["origins"]) == 1
+    assert len(build_solar_cells(np.ones((64, 128, 3)))["origins"]) == 0
+    sky = build_solar_cells(image, interpolate=True)["background"]
+    np.testing.assert_allclose(sky[9, 10], [0, 1, 0])
     check_integrals()
-    print("Solar split, 12 bilinear cells, affine chart and overlap quadrature passed")
+    print("Solar windows, longitude wrap, sky reconstruction and tent moments passed")
 
 
-def main():
+if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("check")
@@ -74,12 +84,8 @@ def main():
     args = parser.parse_args()
     if args.command == "check":
         self_check()
-        return
-    result = build_solar_cells(np.load(args.image, allow_pickle=False), interpolate=args.interpolate)
-    with args.output.open("wb") as stream:
-        np.savez(stream, **result)
-    print(f"Wrote 12 cells from {result['cell_xy'][0]} to {args.output}")
-
-
-if __name__ == "__main__":
-    main()
+    else:
+        cells = build_solar_cells(np.load(args.image, allow_pickle=False), interpolate=args.interpolate)
+        with args.output.open("wb") as stream:
+            np.savez(stream, **cells)
+        print(f"Wrote {len(cells['origins'])} solar windows to {args.output}")
