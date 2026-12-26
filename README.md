@@ -3,13 +3,14 @@
 <p align="center">
   <a href="doc/paper/glints-paper-full.pdf"><strong>Paper and supplement</strong></a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
+  <a href="gpu/README.md">GPU rendering</a> &nbsp;·&nbsp;
   <a href="experiments/pixel.py">One pixel</a> &nbsp;·&nbsp;
   <a href="experiments/README.md">Reproduction guide</a>
 </p>
 
-![Scratches on a car hood and a brushed wrench, with close-ups comparing Wu et al. and our method](doc/images/fig01-workbench.png)
+![A brushed lampshade and scratched wrench with crops comparing RTXDI Point, Wu et al. and our integrator](doc/images/fig01-lamp-wrench.png)
 
-[**Fig. 1**](doc/paper/glints-paper-full.pdf#page=1) · At matched metal-shading time, the CPU normal sampler of Wu et al. produces speckles where our GPU integrator preserves continuous streaks.
+[**Fig. 1**](doc/paper/glints-paper-full.pdf#page=1) · At matched shading time, our GPU integrator preserves streaks that break into speckles with the CPU sampler of Wu et al. The gold brackets mark 128 × 128 crops. Times cover metal shading over the full 4K image. [Measurements and scene credits](experiments/README.md#fig-1).
 
 *A scratch narrower than a pixel can produce its brightest reflection.* We integrate direct illumination over the texture triangles covered by a pixel. The same footprint determines which parts of a lamp appear in reflection, where to refine the sky and where to test shadows.
 
@@ -25,6 +26,16 @@ python src/check.py
 The checks run offline on the CPU. They exercise the integrators on generated inputs and recompute selected paper results from the [included measurements](experiments/README.md). With DirectX Shader Compiler on your path, `python src/check.py --dxc dxc` also compiles the four shader examples.
 
 **Start with [one pixel](experiments/pixel.py).** Run `python experiments/pixel.py` to shade a square lamp, then split it into 16 panels over the same microgeometry. The example compares the boundary integral with the panel sum, then adds a strip blocker and compares four visibility strata with testing every hit.
+
+### Render on the GPU
+
+On Windows with an NVIDIA GPU, [set up the D3D12 tools](gpu/README.md#quick-start) and run the four experiments from the repository root.
+
+```powershell
+python gpu/reproduce.py smoke --fetch
+```
+
+This builds the shaders and renders [the Wu square light](gpu/area/README.md), [Bunny under Room](gpu/ibl/README.md), [the teapot under sixteen panels](gpu/panels/README.md) and [solar highlights on Bunny](gpu/solar/README.md). Look in `work/gpu/` for the previews, measurements and fingerprint checks. Once the inputs are present, omit `--fetch` to run offline.
 
 ## From the paper to the code
 
@@ -64,4 +75,4 @@ The checks run offline on the CPU. They exercise the integrators on generated in
 
 **Fig. 15(b).** With moving blockers at 4K, adaptive sampling uses one to four strata. Across 23 settings with matched scheduling, mean direct-light time falls from **36.11 to 21.69 ms** and relative RGB error from **15.71% to 13.21%**.
 
-The paper reports GPU results from a D3D12 renderer on an RTX 5080 and a CPU baseline from Wu et al. This package contains numerical references, HLSL examples and small measurement records. It omits the production renderer, RTXDI runtime and full scenes. [Scope, data and credits](experiments/README.md).
+The paper reports D3D12 measurements on an RTX 5080 and a CPU baseline from Wu et al. The [GPU experiments](gpu/README.md) rebuild four representative views from source. The [offline examples](experiments/README.md) cover the numerical methods and selected archived measurements, including the Fig. 1 timings. The full 4K showcase scenes are outside this package.

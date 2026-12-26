@@ -1,4 +1,5 @@
 """Recompute selected measurements from the paper's archived crops and records."""
+import json
 from pathlib import Path
 import sys
 
@@ -6,12 +7,73 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+from src.ibl.pack import layers
 from src.solar.prepare import build_solar_cells
 
 
 def check(values, expected, digits):
     """Compare at the precision printed in the paper."""
     np.testing.assert_allclose(values, expected, rtol=0, atol=.5 * 10**-digits)
+
+
+def teaser(scenes):
+    print("Fig. 1    4K metal shading (ms)    RTXDI Point    Wu (CPU)    Ours (GPU)")
+    for name, probes, expected in (("shade", 2048, [183.27, 28.84, 28.72]),
+                                   ("wrench", 2400, [255.97, 251.75, 253.87])):
+        scene = scenes[name]
+        # Point uses one Room evaluation and four lamp passes per batch.
+        batches = np.asarray(scene[f"point_{probes}_ms"])
+        assert batches.shape == (31, 5)
+        times = [np.median(batches.sum(axis=1)), np.median(scene["wu_cpu_ms"]),
+                 np.median(scene["ours_gpu_ms"])]
+        check(times, expected, 2)
+        print(f"{name:7}  {probes} probes per pass     {times[0]:8.2f}     {times[1]:8.2f}      {times[2]:8.2f}")
+    control = np.asarray(scenes["wrench"]["point_2048_ms"])
+    check(np.median(control.sum(axis=1)), 222.17, 2)
+
+
+def material_storage(builds):
+    # Table S1 counts the renderer buffers before alignment. Each node has
+    # one byte per cluster. The other terms are headers, codebook and directions.
+    nodes = sum(h * w for _, _, _, h, w in layers(512))
+    atlas = nodes * 128 + 2560 + 1024 + 32768
+    print("Table S1   Material MiB before alignment        CPU build (s)")
+    print("   Side      Atlas   Normals    Total         Atlas   Pack normals")
+    times = []
+    for b, side, total in zip(builds, (1024, 4096, 8192), (36.16, 96.16, 288.16), strict=True):
+        normals = side * side * 4
+        np.testing.assert_array_equal([b["side"], b["atlas_bytes"], b["normal_bytes"]],
+                                      [side, atlas, normals])
+        sizes = np.array([atlas, normals, atlas + normals]) / 2**20
+        check(sizes, [32.16, normals / 2**20, total], 2)
+        steps = b["steps_s"]
+        bake = sum(t for name, t in steps.items() if name != "pack_normals")
+        pack = steps["pack_normals"]
+        times.append([bake, pack])
+        print(f"   {side:4}     {sizes[0]:6.2f}    {sizes[1]:6.2f}   {sizes[2]:6.2f}"
+              f"        {bake:6.2f}         {pack:6.2f}")
+    check(times, [[17.76, .12], [27.18, 2.00], [40.62, 7.67]], 2)
+
+
+def allocation(rules):
+    print("Table S2   Room         GPU ms   spatial (%)  temporal (%)  peak F1 (%)")
+    rows = []
+    for method in ("ParentsOnly", "Geometry", "PairContrast", "CenterDefect",
+                   "RadianceOnly", "Mixed2k512"):
+        record = rules[method]
+        ms = np.median(record["batch_ms"], axis=1).mean()
+        frames = np.asarray(record["frames"], dtype=float)
+        assert frames.shape == (32, 7) and np.isnan(frames[0, 3])
+        peaks, lost, extra = frames[:, 4:].sum(axis=0)
+        hits = peaks - lost
+        f1 = 100 * 2 * hits / (2 * hits + lost + extra)
+        spatial, temporal = frames[:, :3].max(), frames[1:, 3].mean()
+        rows.append([ms, spatial, temporal, f1])
+        print(f"{method:22}  {ms:.3f}       {spatial:.3f}         {temporal:.3f}       {f1:.2f}")
+    check(np.array(rows)[:, :3], [[.375, .888, 4.943], [.502, .808, 4.732],
+                                 [.504, .730, 4.148], [.514, .720, 4.197],
+                                 [.537, .794, 4.949], [.522, .718, 4.003]], 3)
+    check(np.array(rows)[:, 3], [94.00, 94.24, 94.37, 94.42, 94.21, 94.41], 2)
 
 
 def area(data):
@@ -40,7 +102,7 @@ def area(data):
     check(errors[0], [34.72, 34.24, 34.80, 35.19], 2)
     check(errors[1], [.0161, .0166, .0181, .0202], 4)
     for name, count, row in zip(("Wu", "Six chords"), matches, errors):
-        print(f"Fig. 9  {name}: {count}/487 peaks, crop errors (%) {row.round(4)}")
+        print(f"Fig. 8  {name}: {count}/487 peaks, crop errors (%) {row.round(4)}")
 
 
 def environment(data):
@@ -51,8 +113,8 @@ def environment(data):
     check(timing, [.530, .836], 3)
     check(worst, [.718, 1.216], 3)
     check(temporal, [4.003, 4.169], 3)
-    for i, name in enumerate(("Room", "Kloofendal")):
-        print(f"Sec. 6.2  {name}: {timing[i]:.3f} ms, spatial {worst[i]:.3f}%, temporal {temporal[i]:.3f}%")
+    for i, (section, name) in enumerate((("6.3", "Room"), ("6.1", "Kloofendal"))):
+        print(f"Sec. {section}  {name}: {timing[i]:.3f} ms, spatial {worst[i]:.3f}%, temporal {temporal[i]:.3f}%")
     peaks, lost, strong, missed = frames[1, :, 4:].sum(axis=0)
     recall = 100 * (1 - np.array([lost / peaks, missed / strong]))
     check(recall, [95.61, 99.39], 2)
@@ -119,15 +181,23 @@ def reuse(data):
     check(means, [[16.04, 13.22, 59.59, 34.17], [17.18, 14.64, 5.32, 5.12],
                   [7.68, 7.48, 6.64, 6.85], [15.71, 13.21, 36.11, 21.69]], 2)
     print(f"Fig. 15b  4K Cells / Adaptive: {means[-1, :2].round(2)}%, {means[-1, 2:].round(2)} ms")
+    for name, row, expected in (("Strip", adaptive[-1], [9.02, 8.50]),
+                                ("Square", adaptive[-2], [6.34, 6.47])):
+        check(row[:2], expected, 2)
+        print(f"Fig. 19  {name}, full-frame RGB error: Cells {row[0]:.2f}%, Adaptive {row[1]:.2f}%")
     point_ms, cell_ms, point_error, cell_error = data["bunny"].T
     reductions = 100 * (1 - cell_error / point_error)
     check(np.median(reductions), 82.99, 2)
-    print(f"Sec. 6.3  Bunny frame 16: median error reduction {np.median(reductions):.2f}%"
+    print(f"Sec. 6.4  Bunny frame 16: median error reduction {np.median(reductions):.2f}%"
           f", median saving {np.median(100 * (1 - cell_ms / point_ms)):.2f}%")
 
 
 if __name__ == "__main__":
-    print("Replaying archived measurements. Timings are from the original RTX 5080.")
+    print("Replaying archived measurements. GPU timings are from the RTX 5080.")
+    records = json.loads((HERE / "measurements.json").read_text(encoding="utf-8"))
+    teaser(records["teaser"])
+    material_storage(records["builds"])
+    allocation(records["ranking"])
     with np.load(HERE / "inputs.npz", allow_pickle=False) as data:
         area(data)
         environment(data)
